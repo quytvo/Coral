@@ -34,11 +34,12 @@ from src.utils.seed import set_all_seeds
 
 LOGGER = logging.getLogger(__name__)
 
-# Official CoastWatch / NOAA ERDDAP endpoints for CRW v3.1 daily 5km (0.05 deg) products
+# Official CoastWatch & PacIOOS ERDDAP endpoints for CRW v3.1 daily 5km (0.05 deg) products
 DEFAULT_ERDDAP_BASE = "https://coastwatch.pfeg.noaa.gov/erddap/griddap"
 DEFAULT_CRW_DATASET_ID = "NOAA_DHW"
-DEFAULT_MMM_URL = (
-    "https://pae-paha.pacioos.hawaii.edu/thredds/dodsC/dhw_5km"
+FALLBACK_ERDDAP_ENDPOINTS: Tuple[Tuple[str, str], ...] = (
+    ("https://coastwatch.pfeg.noaa.gov/erddap/griddap", "NOAA_DHW"),
+    ("https://pae-paha.pacioos.hawaii.edu/erddap/griddap", "dhw_5km"),
 )
 
 
@@ -147,6 +148,46 @@ def aggregate_cluster_pixels_to_daily(
     return df, max_official_diff
 
 
+def fetch_erddap_dataset_bounds(
+    erddap_base: str,
+    dataset_id: str,
+    timeout: int = 45,
+) -> Dict[str, Any]:
+    """Query ERDDAP `info/<dataset_id>/index.csv` to obtain exact time bounds & latitude axis direction."""
+    info_base = erddap_base.replace("/griddap", "/info")
+    info_url = f"{info_base}/{dataset_id}/index.csv"
+    with urllib.request.urlopen(info_url, timeout=timeout) as resp:
+        info_df = pd.read_csv(resp)
+
+    def _get_attr(var_name: str, attr_name: str) -> Optional[str]:
+        sub = info_df[(info_df["Variable Name"] == var_name) & (info_df["Attribute Name"] == attr_name)]
+        if sub.empty:
+            return None
+        return str(sub["Value"].iloc[0]).strip()
+
+    t_start_str = _get_attr("NC_GLOBAL", "time_coverage_start") or "1985-04-01T12:00:00Z"
+    t_end_str = _get_attr("NC_GLOBAL", "time_coverage_end") or "2025-12-31T12:00:00Z"
+    t_start = pd.Timestamp(t_start_str).tz_localize(None).normalize()
+    t_end = pd.Timestamp(t_end_str).tz_localize(None).normalize()
+
+    # Detect whether latitude axis is descending (averageSpacing < 0) or ascending (averageSpacing > 0)
+    lat_desc = True
+    lat_spacing = _get_attr("latitude", "averageSpacing")
+    if lat_spacing is not None:
+        try:
+            lat_desc = float(lat_spacing) < 0.0
+        except ValueError:
+            lat_desc = True
+
+    return {
+        "erddap_base": erddap_base,
+        "dataset_id": dataset_id,
+        "time_start": t_start,
+        "time_end": t_end,
+        "lat_descending": lat_desc,
+    }
+
+
 def build_erddap_csv_url(
     dataset_id: str,
     start_date: str,
@@ -154,13 +195,17 @@ def build_erddap_csv_url(
     lat_range: Tuple[float, float],
     lon_range: Tuple[float, float],
     erddap_base: str = DEFAULT_ERDDAP_BASE,
+    lat_descending: bool = True,
 ) -> str:
     """Build an ERDDAP griddap CSV subset query URL for a single reef cluster bounding box."""
     lat_min, lat_max = min(lat_range), max(lat_range)
     lon_min, lon_max = min(lon_range), max(lon_range)
     t_slice = f"[({start_date}T12:00:00Z):1:({end_date}T12:00:00Z)]"
-    # NOAA_DHW latitude axis runs descending (89.975 -> -89.975), so slice high-to-low
-    lat_slice = f"[({lat_max:.3f}):1:({lat_min:.3f})]"
+    lat_slice = (
+        f"[({lat_max:.3f}):1:({lat_min:.3f})]"
+        if lat_descending
+        else f"[({lat_min:.3f}):1:({lat_max:.3f})]"
+    )
     lon_slice = f"[({lon_min:.3f}):1:({lon_max:.3f})]"
     variables = [
         f"CRW_SST{t_slice}{lat_slice}{lon_slice}",
@@ -183,6 +228,21 @@ def _read_erddap_csv_with_retry(
         try:
             with urllib.request.urlopen(url, timeout=timeout) as resp:
                 return pd.read_csv(resp, skiprows=[1])
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="ignore")[:300].replace("\n", " ")
+            except Exception:
+                pass
+            last_exc = exc
+            # Do not retry hard 400/404 query errors 5 times needlessly — surface ERDDAP message immediately
+            if exc.code in (400, 404):
+                raise RuntimeError(f"ERDDAP HTTP {exc.code} for {url} | Server message: {body}") from exc
+            if attempt >= int(max_retries):
+                break
+            sleep_sec = float(base_backoff_sec) * (2.0 ** (attempt - 1))
+            LOGGER.warning("ERDDAP HTTP %d (attempt %d/%d): %s. Retrying in %.1fs...", exc.code, attempt, max_retries, body, sleep_sec)
+            time.sleep(sleep_sec)
         except (urllib.error.URLError, TimeoutError, OSError, pd.errors.EmptyDataError) as exc:
             last_exc = exc
             if attempt >= int(max_retries):
@@ -207,7 +267,7 @@ def fetch_crw_erddap_for_clusters(
     start_year: Optional[int] = None,
     end_year: Optional[int] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Download NOAA CRW v3.1 cluster subsets year-by-year with resume-safe local caching."""
+    """Download NOAA CRW v3.1 cluster subsets year-by-year with auto-clamped ERDDAP bounds & fallback."""
     domain = cfg["domain"]
     lat_bounds = tuple(domain["lat_bounds"])
     lon_bounds = tuple(domain["lon_bounds"])
@@ -216,6 +276,41 @@ def fetch_crw_erddap_for_clusters(
     y_end = int(end_year if end_year is not None else t_cfg["end_year"])
     hs_thresh = float(t_cfg["hotspot_threshold_c"])
     dhw_win = int(t_cfg["dhw_window_days"])
+
+    # Auto-detect live ERDDAP server bounds & latitude ordering (CoastWatch primary, PacIOOS fallback)
+    endpoints = [(erddap_base, dataset_id)] + [
+        ep for ep in FALLBACK_ERDDAP_ENDPOINTS if ep != (erddap_base, dataset_id)
+    ]
+    bounds_meta: Optional[Dict[str, Any]] = None
+    for ep_base, ep_ds in endpoints:
+        try:
+            bounds_meta = fetch_erddap_dataset_bounds(ep_base, ep_ds)
+            LOGGER.info(
+                "Connected to ERDDAP %s/%s (time=%s..%s, lat_descending=%s)",
+                ep_base,
+                ep_ds,
+                bounds_meta["time_start"].date(),
+                bounds_meta["time_end"].date(),
+                bounds_meta["lat_descending"],
+            )
+            break
+        except Exception as exc:
+            LOGGER.warning("ERDDAP metadata probe failed for %s/%s: %s", ep_base, ep_ds, exc)
+
+    if bounds_meta is None:
+        bounds_meta = {
+            "erddap_base": erddap_base,
+            "dataset_id": dataset_id,
+            "time_start": pd.Timestamp("1985-04-01"),
+            "time_end": pd.Timestamp(f"{y_end}-12-31"),
+            "lat_descending": True,
+        }
+
+    active_base = str(bounds_meta["erddap_base"])
+    active_ds = str(bounds_meta["dataset_id"])
+    ds_t_min: pd.Timestamp = bounds_meta["time_start"]
+    ds_t_max: pd.Timestamp = bounds_meta["time_end"]
+    lat_desc = bool(bounds_meta["lat_descending"])
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     cluster_frames: List[pd.DataFrame] = []
@@ -232,20 +327,32 @@ def fetch_crw_erddap_for_clusters(
 
         yearly_chunks: List[pd.DataFrame] = []
         for year in range(y_start, y_end + 1):
+            req_start = max(pd.Timestamp(f"{year}-01-01"), ds_t_min)
+            req_end = min(pd.Timestamp(f"{year}-12-31"), ds_t_max)
+            if req_start > req_end:
+                continue
+
             chunk_file = cache_dir / f"crw_{cluster_id}_{year}.parquet"
             if chunk_file.exists():
                 yearly_chunks.append(pd.read_parquet(chunk_file))
                 continue
 
             url = build_erddap_csv_url(
-                dataset_id=dataset_id,
-                start_date=f"{year}-01-01",
-                end_date=f"{year}-12-31",
+                dataset_id=active_ds,
+                start_date=req_start.strftime("%Y-%m-%d"),
+                end_date=req_end.strftime("%Y-%m-%d"),
                 lat_range=lat_r,
                 lon_range=lon_r,
-                erddap_base=erddap_base,
+                erddap_base=active_base,
+                lat_descending=lat_desc,
             )
-            LOGGER.info("Downloading CRW %s year %d via ERDDAP...", cluster_id, year)
+            LOGGER.info(
+                "Downloading CRW %s year %d (%s..%s) via ERDDAP...",
+                cluster_id,
+                year,
+                req_start.strftime("%Y-%m-%d"),
+                req_end.strftime("%Y-%m-%d"),
+            )
             raw_df = _read_erddap_csv_with_retry(url, timeout=180, max_retries=5, base_backoff_sec=3.0)
 
             raw_df.columns = [c.strip() for c in raw_df.columns]

@@ -237,15 +237,28 @@ def fetch_ersst_v5_erddap(
     erddap_base: str = DEFAULT_ERSST_ERDDAP_BASE,
     dataset_id: str = DEFAULT_ERSST_DATASET_ID,
 ) -> Tuple[pd.DatetimeIndex, np.ndarray, np.ndarray, np.ndarray]:
-    """Download monthly NOAA ERSST v5 tropical Pacific subset (`10S-10N, 120E-280E`)."""
-    t_slice = f"[({start_hist_year}-01-01T00:00:00Z):1:({end_year}-12-01T00:00:00Z)]"
+    """Download monthly NOAA ERSST v5 tropical Pacific subset (`10S-10N, 120E-280E`) with auto-clamped bounds."""
+    # Query ERDDAP info metadata to clamp end date safely to latest published ERSST v5 month
+    t_end_ts = pd.Timestamp(f"{end_year}-12-01")
+    try:
+        info_url = f"{erddap_base.replace('/griddap', '/info')}/{dataset_id}/index.csv"
+        with urllib.request.urlopen(info_url, timeout=45) as resp:
+            info_df = pd.read_csv(resp)
+        sub_end = info_df[(info_df["Variable Name"] == "NC_GLOBAL") & (info_df["Attribute Name"] == "time_coverage_end")]
+        if not sub_end.empty:
+            ds_end = pd.Timestamp(str(sub_end["Value"].iloc[0]).strip()).tz_localize(None).replace(day=1).normalize()
+            t_end_ts = min(t_end_ts, ds_end)
+    except Exception as exc:
+        LOGGER.warning("Could not query ERSST v5 metadata bounds (using default end=%s): %s", t_end_ts.date(), exc)
+
+    t_slice = f"[({start_hist_year}-01-01T00:00:00Z):1:({t_end_ts.strftime('%Y-%m-%d')}T00:00:00Z)]"
     depth_slice = "[(0.0):1:(0.0)]"
     lat_slice = f"[({TROPICAL_PACIFIC_LAT[0]:.1f}):1:({TROPICAL_PACIFIC_LAT[1]:.1f})]"
     lon_slice = f"[({TROPICAL_PACIFIC_LON[0]:.1f}):1:({TROPICAL_PACIFIC_LON[1]:.1f})]"
     query = f"sst{t_slice}{depth_slice}{lat_slice}{lon_slice}"
     url = f"{erddap_base}/{dataset_id}.csv?{urllib.parse.quote(query, safe='[],:()')}"
 
-    LOGGER.info("Downloading NOAA ERSST v5 (%d-%d) from ERDDAP...", start_hist_year, end_year)
+    LOGGER.info("Downloading NOAA ERSST v5 (%d..%s) from ERDDAP...", start_hist_year, t_end_ts.strftime("%Y-%m"))
     df: Optional[pd.DataFrame] = None
     last_exc: Optional[Exception] = None
     for attempt in range(1, 6):
@@ -253,6 +266,20 @@ def fetch_ersst_v5_erddap(
             with urllib.request.urlopen(url, timeout=180) as resp:
                 df = pd.read_csv(resp, skiprows=[1])
             break
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="ignore")[:300].replace("\n", " ")
+            except Exception:
+                pass
+            if exc.code in (400, 404):
+                raise RuntimeError(f"ERSST v5 ERDDAP HTTP {exc.code} for {url} | Server message: {body}") from exc
+            last_exc = exc
+            if attempt >= 5:
+                break
+            sleep_sec = 3.0 * (2.0 ** (attempt - 1))
+            LOGGER.warning("ERSST v5 ERDDAP HTTP %d (attempt %d/5): %s. Retrying in %.1fs...", exc.code, attempt, body, sleep_sec)
+            time.sleep(sleep_sec)
         except (urllib.error.URLError, TimeoutError, OSError, pd.errors.EmptyDataError) as exc:
             last_exc = exc
             if attempt >= 5:
