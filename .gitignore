@@ -1,0 +1,54 @@
+# =====================================================================
+# .gitignore - Enforce Code/Data Separation (DATA_RULES.md Section 1)
+# =====================================================================
+
+# Block all raw, processed, and sample data files (Single Source of Truth lives on Google Drive)
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+data/samples/*
+!data/samples/.gitkeep
+
+# Block binary climate/tabular formats & archives anywhere in repo
+*.parquet
+*.nc
+*.nc4
+*.grib
+*.grib2
+*.idx
+*.zarr/
+*.tar.gz
+*.tgz
+*.zip
+*.feather
+*.h5
+*.hdf5
+
+# Block model checkpoints & serialized weights
+checkpoints/
+*/checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.pkl
+*.joblib
+*.model
+*.txt.model
+
+# Keep lightweight splits committed!
+!splits/splits.json
+!splits/indices.npz
+
+# Secrets & credentials
+.env
+.env.*
+.cdsapirc
+
+# Python / OS / Notebook caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

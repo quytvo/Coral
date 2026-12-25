@@ -1,0 +1,1 @@
+model_variant,hypothesis_role,lead_weeks,n_seeds,crps_ddhw_warm_mean,crps_ddhw_warm_std,winkler_90_warm_mean,winkler_90_warm_std,coverage_90_warm_mean,coverage_90_warm_std,bss_ge4_mean,bss_ge8_mean,prauc_ge4_mean,prauc_ge8_mean,holm_adjusted_p

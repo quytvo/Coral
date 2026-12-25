@@ -1,0 +1,95 @@
+# Global configuration for South China Sea Coral Bleaching Early Warning (1985-2025)
+project:
+  name: "scs_coral_bleaching_enso_nexcp"
+  target_venue: "IEEE International Conference (IEEEtran, 6-8 pages)"
+  default_seed: 42
+  multi_seeds: [42, 100, 2026, 777, 999]
+
+paths:
+  # On Google Colab, mount Drive and point drive_archive_dir to your shared read-only folder;
+  # copy .tar.gz archives to /content/local_cache before extracting (DATA_RULES.md Section 1).
+  raw_dir: "data/raw"
+  processed_dir: "data/processed"
+  samples_dir: "data/samples"
+  splits_file: "splits/splits.json"
+  results_summary_csv: "results/results_summary.csv"
+  ablation_csv: "results/ablation.csv"
+  figures_dir: "results/figures"
+  checkpoints_dir: "checkpoints"
+
+domain:
+  # Strictly South China Sea proper (Phu Quoc ~103.9E excluded per Peer-Review M3)
+  lat_bounds: [0.0, 23.0]
+  lon_bounds: [105.0, 121.0]
+  unit_of_inference: "reef_cluster"
+  clusters:
+    hoang_sa:
+      name_vi: "Quần đảo Hoàng Sa"
+      lat_range: [15.5, 17.2]
+      lon_range: [111.0, 113.0]
+      regime: "offshore_northern"
+    truong_sa:
+      name_vi: "Quần đảo Trường Sa"
+      lat_range: [7.5, 11.6]
+      lon_range: [111.5, 117.5]
+      regime: "offshore_southern"
+    cu_lao_cham_ly_son:
+      name_vi: "Cù Lao Chàm - Lý Sơn"
+      lat_range: [15.2, 16.1]
+      lon_range: [108.4, 109.3]
+      regime: "coastal_central"
+    nha_trang_ninh_thuan:
+      name_vi: "Vịnh Nha Trang - Ninh Thuận"
+      lat_range: [11.5, 12.4]
+      lon_range: [108.9, 109.5]
+      regime: "coastal_upwelling"
+    con_dao:
+      name_vi: "Quần đảo Côn Đảo"
+      lat_range: [8.5, 8.8]
+      lon_range: [106.5, 106.8]
+      regime: "shelf_southern"
+
+temporal_protocol:
+  start_year: 1985
+  end_year: 2025
+  nominal_init_day: 1
+  operational_issue_day: 7   # Accounts for 5-6 day CDS SEAS5 & NOAA ERSST v5 release latency (M4)
+  lead_weeks: [4, 8, 12]     # Exact 28, 56, 84 days from operational_issue_day
+  dhw_window_days: 84
+  hotspot_threshold_c: 1.0
+  bleaching_thresholds_dhw: [4.0, 8.0]
+  warm_season_months: [4, 5, 6, 7, 8, 9, 10]
+  initial_train_years: [1985, 2004]
+  oof_calibration_buffer_years: [1995, 2009]  # Captures 1997-1998 Super El Nino (M2)
+  test_walk_forward_years: [2010, 2025]
+
+dataset_tiers:
+  # Enforce 3-tier Sample-First progression (DATA_RULES.md Section 2)
+  tiny:
+    fraction: 0.03
+    description: "Debug pipeline, shape checks, leakage pytest, and Writing Lead plotting scripts"
+  dev:
+    fraction: 0.15
+    max_year: 2004
+    description: "Model screening and coarse hyperparameter tuning strictly inside <= 2004"
+  full:
+    fraction: 1.00
+    description: "Final 5-seed Walk-Forward evaluation for IEEE paper tables only"
+
+model_defaults:
+  seas5_members_harmonized: 25  # Members 0..24 across 1985-2025
+  seas5_night_utc_hour: 18      # 18:00 UTC = 01:00 AM local SCS nighttime
+  qdm_trailing_window_years: 12
+  quantile_grid: [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.975, 0.99]
+  lgbm:
+    max_depth: 4
+    num_leaves: 15
+    min_child_samples: 30
+    colsample_bytree: 0.8
+    subsample: 0.8
+    learning_rate: 0.05
+    n_estimators: 250
+  nexcp:
+    target_coverage: 0.90
+    half_life_warm_seasons: 5
+    sensitivity_rhos: [0.98, 0.99, 1.00]
