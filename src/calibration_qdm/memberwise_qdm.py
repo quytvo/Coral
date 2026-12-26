@@ -636,6 +636,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--config", type=str, default=None, help="Path to configs/scs_domain.yaml")
     parser.add_argument("--seed", type=int, default=None, help="Deterministic random seed")
+    parser.add_argument("--raw-dir", type=str, default=None, help="Override raw data directory (e.g. Google Drive)")
+    parser.add_argument("--processed-dir", type=str, default=None, help="Override processed data directory")
+    parser.add_argument("--samples-dir", type=str, default=None, help="Override tiny_sample directory")
+    parser.add_argument("--splits-file", type=str, default=None, help="Override splits/splits.json path")
     parser.add_argument(
         "--include-stationary-qm",
         action="store_true",
@@ -652,10 +656,10 @@ def main() -> None:
     seed = int(args.seed if args.seed is not None else cfg["project"]["default_seed"])
     set_all_seeds(seed)
 
-    raw_dir = resolve_project_path(cfg["paths"]["raw_dir"])
-    proc_dir = resolve_project_path(cfg["paths"]["processed_dir"])
-    samples_dir = resolve_project_path(cfg["paths"]["samples_dir"])
-    splits_path = resolve_project_path(cfg["paths"]["splits_file"])
+    raw_dir = resolve_project_path(args.raw_dir or cfg["paths"]["raw_dir"])
+    proc_dir = resolve_project_path(args.processed_dir or cfg["paths"]["processed_dir"])
+    samples_dir = resolve_project_path(args.samples_dir or cfg["paths"]["samples_dir"])
+    splits_path = resolve_project_path(args.splits_file or cfg["paths"]["splits_file"])
 
     crw_df = pd.read_parquet(raw_dir / "crw_clusters_daily.parquet")
     seas5_df = pd.read_parquet(proc_dir / "seas5_clusters_member_daily.parquet")

@@ -350,7 +350,8 @@ class BleachingProbabilityCalibrator:
         p0_8 = np.empty(n_eval, dtype=np.float64) if self.method == "venn_abers" else None
         p1_8 = np.empty(n_eval, dtype=np.float64) if self.method == "venn_abers" else None
 
-        for h, idx_grp in eval_slice_df.groupby("lead_weeks").groups.items():
+        eval_reset = eval_slice_df.reset_index(drop=True)
+        for h, idx_grp in eval_reset.groupby("lead_weeks").groups.items():
             h_int = int(h)
             row_idx = np.asarray(list(idx_grp), dtype=np.int64)
             sub_h = hist[hist["lead_weeks"].astype(int) == h_int]

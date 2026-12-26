@@ -31,27 +31,41 @@ DEFAULT_QUANTILE_GRID: Tuple[float, ...] = (0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 
 VALID_ENSO_MODES = ("none", "canonical_nino34", "canonical_pc1", "ep_cp")
 
 
-def get_feature_columns(enso_mode: str = "ep_cp", include_cluster_code: bool = True) -> List[str]:
-    """Return the locked ~12-14 input feature names for a given 3-tier H1 ENSO ablation mode (Peer-Review M5)."""
+def get_feature_columns(
+    enso_mode: str = "ep_cp",
+    include_cluster_code: bool = True,
+    include_atmos_covariates: bool = True,
+) -> List[str]:
+    """Return the locked input feature names for a given 3-tier H1 ENSO ablation mode (Peer-Review M5).
+
+    When `include_atmos_covariates=False` (Tier-A SST-only mode), omits `ssrd_anom_mean` and
+    `wind10m_anom_mean` cleanly instead of feeding fabricated zeros into LightGBM/GAM/TreeSHAP.
+    """
     if enso_mode not in VALID_ENSO_MODES:
         raise ValueError(f"enso_mode must be one of {VALID_ENSO_MODES}, got {enso_mode!r}")
 
     cols: List[str] = [
-        # Pillar 1 SEAS5 post-QDM & strictly causal meteorological anomalies (5)
+        # Pillar 1 SEAS5 post-QDM summaries (3)
         "qdm_dhw_mean",
         "qdm_dhw_q90",
         "qdm_dhw_spread",
-        "ssrd_anom_mean",
-        "wind10m_anom_mean",
-        # Observed CRW state on or before t_issue (4)
-        "dhw_t_issue",
-        "dhw_known_future_window",
-        "hotspot_7d_mean",
-        "sst_trend_14d",
-        # Seasonal cycle (2)
-        "sin_month",
-        "cos_month",
     ]
+    if include_atmos_covariates:
+        # Optional Tier-B strictly causal meteorological anomalies (2)
+        cols.extend(["ssrd_anom_mean", "wind10m_anom_mean"])
+
+    cols.extend(
+        [
+            # Observed CRW state on or before t_issue (4)
+            "dhw_t_issue",
+            "dhw_known_future_window",
+            "hotspot_7d_mean",
+            "sst_trend_14d",
+            # Seasonal cycle (2)
+            "sin_month",
+            "cos_month",
+        ]
+    )
 
     if enso_mode == "canonical_nino34":
         cols.append("nino34_t0_minus_1")
@@ -265,13 +279,14 @@ class DampedPersistenceBaseline:
         return self
 
     def predict(self, eval_df: pd.DataFrame) -> QuantilePredictionBundle:
-        n_rows = len(eval_df)
+        eval_reset = eval_df.reset_index(drop=True)
+        n_rows = len(eval_reset)
         raw_preds = np.zeros((n_rows, len(self.quantiles)), dtype=np.float64)
 
-        for h, idx_grp in eval_df.groupby("lead_weeks").groups.items():
+        for h, idx_grp in eval_reset.groupby("lead_weeks").groups.items():
             h_int = int(h)
             row_idx = np.asarray(list(idx_grp), dtype=np.int64)
-            sub = eval_df.iloc[row_idx]
+            sub = eval_reset.iloc[row_idx]
             x_raw = np.nan_to_num(sub[list(self.PERSISTENCE_COLS)].to_numpy(dtype=np.float64), nan=0.0)
             scaler = self._scalers.get(h_int)
             x_scaled = scaler.transform(x_raw) if scaler is not None else x_raw
@@ -512,6 +527,7 @@ class LightweightQuantileGAM:
         degree: int = 2,
         alpha: float = 0.03,
         seed: int = 42,
+        include_atmos_covariates: bool = True,
     ) -> None:
         if enso_mode not in VALID_ENSO_MODES:
             raise ValueError(f"Invalid enso_mode {enso_mode!r}; expected one of {VALID_ENSO_MODES}")
@@ -521,8 +537,13 @@ class LightweightQuantileGAM:
         self.degree = int(degree)
         self.alpha = float(alpha)
         self.seed = int(seed)
+        self.include_atmos_covariates = bool(include_atmos_covariates)
 
-        self.continuous_cols = get_feature_columns(enso_mode=enso_mode, include_cluster_code=False)
+        self.continuous_cols = get_feature_columns(
+            enso_mode=enso_mode,
+            include_cluster_code=False,
+            include_atmos_covariates=self.include_atmos_covariates,
+        )
         self._scalers: Dict[int, StandardScaler] = {}
         self._splines: Dict[int, SplineTransformer] = {}
         self._encoders: Dict[int, OneHotEncoder] = {}
@@ -584,11 +605,12 @@ class LightweightQuantileGAM:
         return self
 
     def predict(self, eval_df: pd.DataFrame) -> QuantilePredictionBundle:
-        raw_preds = np.zeros((len(eval_df), len(self.quantiles)), dtype=np.float64)
-        for h, idx_grp in eval_df.groupby("lead_weeks").groups.items():
+        eval_reset = eval_df.reset_index(drop=True)
+        raw_preds = np.zeros((len(eval_reset), len(self.quantiles)), dtype=np.float64)
+        for h, idx_grp in eval_reset.groupby("lead_weeks").groups.items():
             h_int = int(h)
             row_idx = np.asarray(list(idx_grp), dtype=np.int64)
-            sub = eval_df.iloc[row_idx]
+            sub = eval_reset.iloc[row_idx]
 
             if h_int in self._splines:
                 design_x = self._transform_design_matrix(sub, h_int=h_int, fit=False)

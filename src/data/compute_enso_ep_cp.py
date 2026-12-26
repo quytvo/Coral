@@ -325,7 +325,11 @@ def generate_synthetic_ersst_v5_grid(
     yr_frac = months.year.to_numpy(dtype=np.float64) + (m_num - 0.5) / 12.0
 
     # Spatial warm-pool to cold-tongue background + seasonal cycle
-    base_spatial = 28.5 - 3.2 * ((lons_360 - 140.0) / 140.0) ** 1.4 - 0.015 * (lats**2)
+    base_spatial = (
+        28.5
+        - 3.2 * (np.maximum(0.0, (lons_360 - 120.0) / 160.0)) ** 1.4
+        - 0.015 * (lats**2)
+    )
     seasonal = (
         0.9
         * np.cos(2.0 * np.pi * (m_num[:, np.newaxis] - 3.5) / 12.0)

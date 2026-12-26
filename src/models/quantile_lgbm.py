@@ -78,6 +78,7 @@ class QuantileLightGBMModel:
         reg_lambda: float = 0.1,
         seed: int = 42,
         allow_tiny_tier_relaxation: bool = True,
+        include_atmos_covariates: bool = True,
     ) -> None:
         if enso_mode not in VALID_ENSO_MODES:
             raise ValueError(f"enso_mode must be one of {VALID_ENSO_MODES}, got {enso_mode!r}")
@@ -103,8 +104,13 @@ class QuantileLightGBMModel:
         self.reg_lambda = float(reg_lambda)
         self.seed = int(seed)
         self.allow_tiny_tier_relaxation = bool(allow_tiny_tier_relaxation)
+        self.include_atmos_covariates = bool(include_atmos_covariates)
 
-        self.feature_cols: List[str] = get_feature_columns(enso_mode=enso_mode, include_cluster_code=True)
+        self.feature_cols: List[str] = get_feature_columns(
+            enso_mode=enso_mode,
+            include_cluster_code=True,
+            include_atmos_covariates=self.include_atmos_covariates,
+        )
         self._estimators: Dict[Tuple[int, float], lgb.LGBMRegressor] = {}
         self._const_fallback: Dict[Tuple[int, float], float] = {}
 
@@ -119,7 +125,13 @@ class QuantileLightGBMModel:
             if col == "cluster_code":
                 x_df[col] = pd.to_numeric(x_df[col], errors="coerce").fillna(0).astype(np.int32)
             else:
-                x_df[col] = pd.to_numeric(x_df[col], errors="coerce").fillna(0.0).astype(np.float64)
+                series_num = pd.to_numeric(x_df[col], errors="coerce").astype(np.float64)
+                if len(series_num) > 0 and series_num.isna().all():
+                    raise ValueError(
+                        f"Active feature column {col!r} is 100% NaN. If running Tier-A SST-only mode, "
+                        "set `use_atmos_covariates: false` (include_atmos_covariates=False)."
+                    )
+                x_df[col] = series_num.fillna(0.0)
         return x_df
 
     def fit(self, train_df: pd.DataFrame) -> "QuantileLightGBMModel":
@@ -176,12 +188,13 @@ class QuantileLightGBMModel:
 
     def predict(self, eval_df: pd.DataFrame) -> QuantilePredictionBundle:
         """Predict non-negative, isotonic-rearranged `Delta_DHW_future` and total `DHW` quantiles."""
-        raw_preds = np.zeros((len(eval_df), len(self.quantiles)), dtype=np.float64)
+        eval_reset = eval_df.reset_index(drop=True)
+        raw_preds = np.zeros((len(eval_reset), len(self.quantiles)), dtype=np.float64)
 
-        for h, idx_grp in eval_df.groupby("lead_weeks").groups.items():
+        for h, idx_grp in eval_reset.groupby("lead_weeks").groups.items():
             h_int = int(h)
             row_idx = np.asarray(list(idx_grp), dtype=np.int64)
-            sub = eval_df.iloc[row_idx]
+            sub = eval_reset.iloc[row_idx]
             x_h = self.prepare_features(sub)
 
             for j, tau in enumerate(self.quantiles):

@@ -237,13 +237,14 @@ def _compute_causal_seas5_window_features(
     mmm_by_cluster: Dict[str, float],
     dhw_known_lookup: Dict[Tuple[str, pd.Timestamp, int], float],
     lead_weeks_list: Sequence[int],
+    n_members_expected: int = 25,
     hotspot_threshold_c: float = 1.0,
     bleaching_thresholds: Tuple[float, float] = (4.0, 8.0),
 ) -> pd.DataFrame:
     """Summarize member-wise raw SEAS5 future-window metrics and strictly causal meteorological anomalies."""
     member_cols = sorted([c for c in seas5_daily_df.columns if c.startswith("sst_m")])
-    if len(member_cols) != 25:
-        raise ValueError(f"Expected exactly 25 harmonized SEAS5 member columns, found {len(member_cols)}")
+    if len(member_cols) != int(n_members_expected):
+        raise ValueError(f"Expected exactly {n_members_expected} harmonized SEAS5 member columns, found {len(member_cols)}")
 
     df = seas5_daily_df.copy()
     df["nominal_init_date"] = pd.to_datetime(df["nominal_init_date"]).dt.normalize()
@@ -257,9 +258,9 @@ def _compute_causal_seas5_window_features(
         grp_sorted = grp.sort_values("valid_date")
         mmm_val = float(mmm_by_cluster[str(cid)])
         v_dates = grp_sorted["valid_date"].to_numpy()
-        sst_mat = grp_sorted[member_cols].to_numpy(dtype=np.float64)  # (n_days, 25)
-        ssrd_vec = grp_sorted["ssrd_wm2"].to_numpy(dtype=np.float64)
-        wind_vec = grp_sorted["wind10m_ms"].to_numpy(dtype=np.float64)
+        sst_mat = grp_sorted[member_cols].to_numpy(dtype=np.float64)  # (n_days, M)
+        ssrd_vec = grp_sorted["ssrd_wm2"].to_numpy(dtype=np.float64) if "ssrd_wm2" in grp_sorted.columns else np.full(len(grp_sorted), np.nan)
+        wind_vec = grp_sorted["wind10m_ms"].to_numpy(dtype=np.float64) if "wind10m_ms" in grp_sorted.columns else np.full(len(grp_sorted), np.nan)
 
         # Member-wise daily HotSpot and DHW contribution BEFORE ensemble averaging (Jensen's inequality!)
         hs_mat = np.maximum(0.0, sst_mat - mmm_val)
@@ -274,10 +275,14 @@ def _compute_causal_seas5_window_features(
             if not np.any(win_mask):
                 continue
 
-            # Sum future daily DHW contribution per member m in 0..24 -> shape (25,)
             member_delta_dhw = np.sum(contrib_mat[win_mask, :], axis=0)
             known_val = float(dhw_known_lookup.get((str(cid), pd.Timestamp(t_issue), h_int), 0.0))
             member_total_dhw = known_val + member_delta_dhw
+
+            ssrd_win = ssrd_vec[win_mask]
+            wind_win = wind_vec[win_mask]
+            ssrd_mean = float(np.nanmean(ssrd_win)) if np.any(~np.isnan(ssrd_win)) else np.nan
+            wind_mean = float(np.nanmean(wind_win)) if np.any(~np.isnan(wind_win)) else np.nan
 
             rows.append(
                 {
@@ -291,8 +296,8 @@ def _compute_causal_seas5_window_features(
                     "raw_seas5_delta_dhw_spread": float(np.std(member_delta_dhw, ddof=1)),
                     "raw_seas5_prob_ge4": float(np.mean(member_total_dhw >= float(bleaching_thresholds[0]))),
                     "raw_seas5_prob_ge8": float(np.mean(member_total_dhw >= float(bleaching_thresholds[1]))),
-                    "ssrd_mean_wm2": float(np.mean(ssrd_vec[win_mask])),
-                    "wind10m_mean_ms": float(np.mean(wind_vec[win_mask])),
+                    "ssrd_mean_wm2": ssrd_mean,
+                    "wind10m_mean_ms": wind_mean,
                 }
             )
 
@@ -300,8 +305,9 @@ def _compute_causal_seas5_window_features(
     feat_df["init_month"] = feat_df["nominal_init_date"].dt.month
 
     # Strictly causal anomaly standardization (`nominal_init_date < current_nominal_init_date` ONLY, m4)
-    ssrd_anom = np.zeros(len(feat_df), dtype=np.float64)
-    wind_anom = np.zeros(len(feat_df), dtype=np.float64)
+    # Preserves NaN provenance when Tier-A SST-only runs do not include wind/ssrd streams
+    ssrd_anom = np.full(len(feat_df), np.nan, dtype=np.float64)
+    wind_anom = np.full(len(feat_df), np.nan, dtype=np.float64)
 
     for (cid, h_int), sub_idx in feat_df.groupby(["cluster_id", "lead_weeks"]).groups.items():
         idx_arr = np.asarray(list(sub_idx), dtype=np.int64)
@@ -312,28 +318,22 @@ def _compute_causal_seas5_window_features(
         wind_vals = sub["wind10m_mean_ms"].to_numpy(dtype=np.float64)
 
         for pos in range(len(idx_arr)):
-            prior_same_month = (t0_vals < t0_vals[pos]) & (m_vals == m_vals[pos])
-            if int(np.sum(prior_same_month)) >= 2:
-                ref_mask = prior_same_month
-            else:
-                ref_mask = t0_vals < t0_vals[pos]
-
-            n_ref = int(np.sum(ref_mask))
-            if n_ref == 0:
-                ssrd_anom[idx_arr[pos]] = 0.0
-                wind_anom[idx_arr[pos]] = 0.0
-            elif n_ref == 1:
-                ssrd_anom[idx_arr[pos]] = float(ssrd_vals[pos] - ssrd_vals[ref_mask][0])
-                wind_anom[idx_arr[pos]] = float(wind_vals[pos] - wind_vals[ref_mask][0])
-            else:
-                s_sd = float(np.std(ssrd_vals[ref_mask], ddof=1))
-                w_sd = float(np.std(wind_vals[ref_mask], ddof=1))
-                ssrd_anom[idx_arr[pos]] = (
-                    float((ssrd_vals[pos] - np.mean(ssrd_vals[ref_mask])) / s_sd) if s_sd > 1e-9 else 0.0
-                )
-                wind_anom[idx_arr[pos]] = (
-                    float((wind_vals[pos] - np.mean(wind_vals[ref_mask])) / w_sd) if w_sd > 1e-9 else 0.0
-                )
+            for target_arr, src_vals in ((ssrd_anom, ssrd_vals), (wind_anom, wind_vals)):
+                if np.isnan(src_vals[pos]):
+                    continue
+                prior_valid = (t0_vals < t0_vals[pos]) & (~np.isnan(src_vals))
+                prior_same_month = prior_valid & (m_vals == m_vals[pos])
+                ref_mask = prior_same_month if int(np.sum(prior_same_month)) >= 2 else prior_valid
+                n_ref = int(np.sum(ref_mask))
+                if n_ref == 0:
+                    target_arr[idx_arr[pos]] = 0.0
+                elif n_ref == 1:
+                    target_arr[idx_arr[pos]] = float(src_vals[pos] - src_vals[ref_mask][0])
+                else:
+                    sd = float(np.std(src_vals[ref_mask], ddof=1))
+                    target_arr[idx_arr[pos]] = (
+                        float((src_vals[pos] - np.mean(src_vals[ref_mask])) / sd) if sd > 1e-9 else 0.0
+                    )
 
     feat_df["ssrd_anom_mean"] = ssrd_anom
     feat_df["wind10m_anom_mean"] = wind_anom
@@ -465,11 +465,13 @@ def build_causal_feature_panel(
     panel = panel.merge(enso_clean[existing_enso_cols], on="nominal_init_date", how="left")
 
     # Merge strictly causal SEAS5 member-wise raw summaries & meteorological anomalies
+    n_harm_cfg = int(cfg["model_defaults"]["seas5_members_harmonized"])
     seas5_feats = _compute_causal_seas5_window_features(
         seas5_daily_df=seas5_daily_df,
         mmm_by_cluster=mmm_by_cluster,
         dhw_known_lookup=dhw_known_lookup,
         lead_weeks_list=lead_weeks_list,
+        n_members_expected=n_harm_cfg,
         hotspot_threshold_c=hs_thresh,
         bleaching_thresholds=b_thresh,
     )
@@ -478,6 +480,13 @@ def build_causal_feature_panel(
         on=["cluster_id", "nominal_init_date", "issue_date", "lead_weeks"],
         how="left",
     )
+    missing_seas5_rows = int(panel["raw_seas5_delta_dhw_mean"].isna().sum())
+    if missing_seas5_rows > 0:
+        LOGGER.warning(
+            "SEAS5 coverage gap detected: %d/%d panel rows have missing SEAS5 forecasts.",
+            missing_seas5_rows,
+            len(panel),
+        )
 
     panel = panel.sort_values(["issue_date", "cluster_code", "lead_weeks"]).reset_index(drop=True)
     return panel

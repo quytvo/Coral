@@ -77,6 +77,7 @@ def build_model_instance(
     """Factory creating any baseline, GAM, or Quantile LightGBM model variant deterministically."""
     quantiles = tuple(float(q) for q in cfg["model_defaults"]["quantile_grid"])
     lgbm_cfg = cfg["model_defaults"]["lgbm"]
+    use_atmos = bool(cfg["model_defaults"].get("use_atmos_covariates", True))
     allow_tiny_relax = tier == "tiny"
 
     if model_name == "climatology":
@@ -92,13 +93,13 @@ def build_model_instance(
     if model_name == "qdm_only":
         return QDMOnlyBaseline(quantiles=quantiles)
     if model_name == "gam_no_enso":
-        return LightweightQuantileGAM(enso_mode="none", quantiles=quantiles, seed=seed)
+        return LightweightQuantileGAM(enso_mode="none", quantiles=quantiles, seed=seed, include_atmos_covariates=use_atmos)
     if model_name == "gam_nino34":
-        return LightweightQuantileGAM(enso_mode="canonical_nino34", quantiles=quantiles, seed=seed)
+        return LightweightQuantileGAM(enso_mode="canonical_nino34", quantiles=quantiles, seed=seed, include_atmos_covariates=use_atmos)
     if model_name == "gam_pc1":
-        return LightweightQuantileGAM(enso_mode="canonical_pc1", quantiles=quantiles, seed=seed)
+        return LightweightQuantileGAM(enso_mode="canonical_pc1", quantiles=quantiles, seed=seed, include_atmos_covariates=use_atmos)
     if model_name == "gam_ep_cp":
-        return LightweightQuantileGAM(enso_mode="ep_cp", quantiles=quantiles, seed=seed)
+        return LightweightQuantileGAM(enso_mode="ep_cp", quantiles=quantiles, seed=seed, include_atmos_covariates=use_atmos)
 
     lgbm_modes = {
         "lgbm_no_enso": "none",
@@ -119,6 +120,7 @@ def build_model_instance(
             n_estimators=int(lgbm_cfg["n_estimators"]),
             seed=seed,
             allow_tiny_tier_relaxation=allow_tiny_relax,
+            include_atmos_covariates=use_atmos,
         )
 
     raise ValueError(f"Unknown model_name {model_name!r}; expected one of {VALID_MODEL_NAMES}")
@@ -381,6 +383,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--nexcp-rho", type=float, default=None, help="Override a priori NexCP decay rho")
     parser.add_argument("--refit-freq", type=str, choices=["yearly", "monthly"], default="yearly")
     parser.add_argument("--no-resume", action="store_true", help="Recompute folds even if checkpoint exists")
+    parser.add_argument("--processed-dir", type=str, default=None, help="Override processed data directory (e.g. Drive)")
+    parser.add_argument("--splits-file", type=str, default=None, help="Override splits/splits.json path")
+    parser.add_argument("--checkpoint-dir", type=str, default=None, help="Override checkpoints directory (e.g. Drive)")
     return parser.parse_args()
 
 
@@ -389,6 +394,12 @@ def main() -> None:
     args = parse_args()
     cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
     cfg = load_domain_config(cfg_path)
+    if args.processed_dir:
+        cfg["paths"]["processed_dir"] = args.processed_dir
+    if args.splits_file:
+        cfg["paths"]["splits_file"] = args.splits_file
+    if args.checkpoint_dir:
+        cfg["paths"]["checkpoints_dir"] = args.checkpoint_dir
 
     if args.all_seeds:
         seeds = [int(s) for s in cfg["project"]["multi_seeds"]]

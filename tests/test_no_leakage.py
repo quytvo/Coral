@@ -418,5 +418,66 @@ def test_pillar3_nexcp_and_prob_calibration_zero_leakage_and_coherence() -> None
         assert np.max(np.abs(p_clean.prob_ge8 - p_pert.prob_ge8)) <= 1e-12
 
 
+def test_sst_night_request_and_tier_a_sst_only_pipeline() -> None:
+    """Verify Tier-A `sst_night` CDS request has exact 96 18:00 UTC steps and runs end-to-end with NaN wind/ssrd."""
+    from src.calibration_qdm.memberwise_qdm import attach_qdm_features_to_panel
+    from src.data.build_causal_dataset import is_causally_settled_mask
+    from src.data.download_seas5 import build_cds_sst_night_request
+    from src.models.baselines import LightweightQuantileGAM, get_feature_columns
+    from src.models.quantile_lgbm import QuantileLightGBMModel
+
+    req = build_cds_sst_night_request(years=[2024], area_nwse=(23.0, 105.0, 0.0, 121.0), forecast_days=96)
+    assert req["variable"] == ["sea_surface_temperature"]
+    assert len(req["leadtime_hour"]) == 96
+    assert req["leadtime_hour"][0] == "18"
+    assert req["leadtime_hour"][-1] == str(18 + 24 * 95)
+    assert all((int(h) % 24) == 18 for h in req["leadtime_hour"])
+
+    # Tier-A SST-only feature schema drops wind/ssrd cleanly
+    feats_a = get_feature_columns(enso_mode="ep_cp", include_cluster_code=True, include_atmos_covariates=False)
+    assert "wind10m_anom_mean" not in feats_a
+    assert "ssrd_anom_mean" not in feats_a
+    assert "E_t0" in feats_a and "C_t0" in feats_a
+
+    # End-to-end Tier-A SST-only smoke check with wind10m_ms & ssrd_wm2 set to NaN
+    cfg, crw_df, _, ersst_tuple, seas5_df, _ = _build_compact_four_stream_fixture(seed=42)
+    ersst_months, ersst_grid, e_lats, e_lons = ersst_tuple
+    seas5_tier_a = seas5_df.copy()
+    seas5_tier_a["wind10m_ms"] = np.float32(np.nan)
+    seas5_tier_a["ssrd_wm2"] = np.float32(np.nan)
+
+    enso_df = compute_causal_enso_table_from_grid(
+        ersst_months=ersst_months,
+        sst_grid=ersst_grid,
+        lats=e_lats,
+        lons_360=e_lons,
+        start_year=1995,
+        end_year=2012,
+        operational_issue_day=7,
+    )
+    panel_a = build_causal_feature_panel(cfg, crw_df, enso_df, seas5_tier_a)
+    assert panel_a["wind10m_anom_mean"].isna().all()
+    assert panel_a["ssrd_anom_mean"].isna().all()
+
+    qdm_a = compute_qdm_panel_features(cfg, crw_df, seas5_tier_a, panel_a, method="causal_qdm")
+    full_a = attach_qdm_features_to_panel(panel_a, qdm_a)
+
+    t_issue = pd.Timestamp("2010-06-07")
+    settled = is_causally_settled_mask(full_a["issue_date"], full_a["lead_weeks"], t_issue)
+    eval_sl = full_a[pd.to_datetime(full_a["issue_date"]).dt.normalize() == t_issue].copy()
+
+    gam = LightweightQuantileGAM(enso_mode="ep_cp", seed=42, include_atmos_covariates=False).fit(full_a.loc[settled])
+    lgbm = QuantileLightGBMModel(
+        enso_mode="ep_cp", n_estimators=40, seed=42, include_atmos_covariates=False
+    ).fit(full_a.loc[settled])
+
+    for model in (gam, lgbm):
+        b = model.predict(eval_sl)
+        assert not np.isnan(b.total_dhw_quantiles).any()
+        assert np.all(b.delta_dhw_quantiles >= 0.0)
+        assert np.all(np.diff(b.total_dhw_quantiles, axis=1) >= -1e-12)
+
+
+
 
 

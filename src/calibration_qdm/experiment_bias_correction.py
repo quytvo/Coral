@@ -344,6 +344,9 @@ def parse_args() -> argparse.Namespace:
         help="Disable semi-parametric exponential tail extrapolation for ablation",
     )
     parser.add_argument("--tag", type=str, default=None, help="Optional custom suffix for run_id")
+    parser.add_argument("--raw-dir", type=str, default=None, help="Override raw data directory (e.g. Google Drive)")
+    parser.add_argument("--processed-dir", type=str, default=None, help="Override processed data directory")
+    parser.add_argument("--splits-file", type=str, default=None, help="Override splits/splits.json path")
     parser.add_argument(
         "--compare-only",
         action="store_true",
@@ -357,6 +360,12 @@ def main() -> None:
     args = parse_args()
     cfg_path = Path(args.config) if args.config else DEFAULT_CONFIG_PATH
     cfg = load_domain_config(cfg_path)
+    if args.raw_dir:
+        cfg["paths"]["raw_dir"] = args.raw_dir
+    if args.processed_dir:
+        cfg["paths"]["processed_dir"] = args.processed_dir
+    if args.splits_file:
+        cfg["paths"]["splits_file"] = args.splits_file
 
     if args.compare_only:
         comp_df = build_comparison_table(cfg=cfg, tier_filter=args.tier)

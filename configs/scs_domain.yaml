@@ -79,6 +79,7 @@ dataset_tiers:
 model_defaults:
   seas5_members_harmonized: 25  # Members 0..24 across 1985-2025
   seas5_night_utc_hour: 18      # 18:00 UTC = 01:00 AM local SCS nighttime
+  use_atmos_covariates: false   # Tier A SST-only default (set true after downloading Tier B wind/accum)
   qdm_trailing_window_years: 12
   quantile_grid: [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.975, 0.99]
   lgbm:

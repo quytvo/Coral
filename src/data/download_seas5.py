@@ -28,7 +28,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import shutil
+import sys
 import tarfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -37,7 +41,7 @@ import numpy as np
 import pandas as pd
 
 from src.data.curate_gcbd import haversine_distance_km
-from src.utils.config import load_domain_config, resolve_project_path, stage_archive_to_local_cache
+from src.utils.config import PROJECT_ROOT, load_domain_config, resolve_project_path, stage_archive_to_local_cache
 from src.utils.seed import set_all_seeds
 
 LOGGER = logging.getLogger(__name__)
@@ -62,6 +66,56 @@ KNOWN_COASTAL_LAND_NODES: Tuple[Tuple[float, float], ...] = (
     (19.0, 109.0),
     (19.0, 110.0),
 )
+
+
+def build_cds_sst_night_request(
+    years: Sequence[int],
+    months: Sequence[int] = tuple(range(1, 13)),
+    area_nwse: Tuple[float, float, float, float] = (23.0, 105.0, 0.0, 121.0),
+    forecast_days: int = FORECAST_DAYS_TOTAL,
+    night_utc_hour: int = 18,
+) -> Dict[str, Any]:
+    """Build CDS GRIB request for `sea_surface_temperature` ONLY at `18:00 UTC` (`18, 42, ..., 2298`).
+
+    Reduces SST MARS tape fields by 75% (96 steps instead of 384), allowing 4-year MARS batches.
+    Note: CDS `seasonal-original-single-levels` does not accept a `number` subset parameter;
+    harmonization to members `0..24` is performed locally in `parse_seas5_grib_directory`.
+    """
+    h_offset = int(night_utc_hour) % 24
+    return {
+        "originating_centre": "ecmwf",
+        "system": "51",
+        "variable": ["sea_surface_temperature"],
+        "year": [f"{int(y):04d}" for y in years],
+        "month": [f"{int(m):02d}" for m in months],
+        "day": ["01"],
+        "leadtime_hour": [str(24 * d + h_offset) for d in range(int(forecast_days))],
+        "area": [float(x) for x in area_nwse],
+        "data_format": "grib",
+    }
+
+
+def build_cds_wind_request(
+    years: Sequence[int],
+    months: Sequence[int] = tuple(range(1, 13)),
+    area_nwse: Tuple[float, float, float, float] = (23.0, 105.0, 0.0, 121.0),
+    forecast_days: int = FORECAST_DAYS_TOTAL,
+) -> Dict[str, Any]:
+    """Build CDS GRIB request for 6-hourly 10m wind components (`u10`, `v10`) separate from SST."""
+    return {
+        "originating_centre": "ecmwf",
+        "system": "51",
+        "variable": [
+            "10m_u_component_of_wind",
+            "10m_v_component_of_wind",
+        ],
+        "year": [f"{int(y):04d}" for y in years],
+        "month": [f"{int(m):02d}" for m in months],
+        "day": ["01"],
+        "leadtime_hour": [str(h) for h in range(6, int(forecast_days) * 24 + 1, 6)],
+        "area": [float(x) for x in area_nwse],
+        "data_format": "grib",
+    }
 
 
 def build_cds_instant_request(
@@ -378,6 +432,94 @@ def _month_chunks(chunk_size_months: int) -> List[List[int]]:
     return [list(range(m, min(13, m + step))) for m in range(1, 13, step)]
 
 
+DEFAULT_CDS_API_URL = "https://cds.climate.copernicus.eu/api"
+
+
+def _load_dotenv_file(env_path: Path) -> Dict[str, str]:
+    """Parse key=value pairs from a local `.env` file without requiring external dependencies."""
+    parsed: Dict[str, str] = {}
+    if not env_path.exists():
+        return parsed
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k:
+            parsed[k] = v
+    return parsed
+
+
+def _create_cds_client(wait_until_complete: bool = True) -> Any:
+    """Create a `cdsapi.Client` with explicit Colab vs. Local `.env` branching.
+
+    - On Google Colab: preserves the standard `/root/.cdsapirc` (populated from Colab Secret `CDSAPI_KEY`)
+      or `CDSAPI_KEY` environment variable without altering Colab paths.
+    - On Local machine: reads `CDSAPI_KEY` and `CDSAPI_URL` from project `.env` (gitignored), falling back
+      to environment variables or `~/.cdsapirc`.
+    """
+    import cdsapi  # Lazy import so offline tests run without cdsapi
+
+    is_colab = ("google.colab" in sys.modules) or Path("/content").exists()
+    if is_colab:
+        # Colab mode: keep standard /root/.cdsapirc (from Colab Secret CDSAPI_KEY) untouched
+        if Path("/root/.cdsapirc").exists():
+            return cdsapi.Client(wait_until_complete=wait_until_complete)
+        env_key = os.environ.get("CDSAPI_KEY", "").strip()
+        env_url = os.environ.get("CDSAPI_URL", DEFAULT_CDS_API_URL).strip()
+        if env_key:
+            return cdsapi.Client(url=env_url, key=env_key, wait_until_complete=wait_until_complete)
+        return cdsapi.Client(wait_until_complete=wait_until_complete)
+    else:
+        # Local mode: load from project `.env` first, then env vars, then `~/.cdsapirc`
+        dotenv_vals = _load_dotenv_file(PROJECT_ROOT / ".env")
+        local_key = (dotenv_vals.get("CDSAPI_KEY") or os.environ.get("CDSAPI_KEY") or "").strip()
+        local_url = (dotenv_vals.get("CDSAPI_URL") or os.environ.get("CDSAPI_URL") or DEFAULT_CDS_API_URL).strip()
+        if local_key:
+            return cdsapi.Client(url=local_url, key=local_key, wait_until_complete=wait_until_complete)
+        return cdsapi.Client(wait_until_complete=wait_until_complete)
+
+
+def _extract_remote_status(remote_obj: Any) -> Tuple[str, str]:
+    """Inspect a cdsapi/datapi remote reply object and return `(normalized_status, error_message)`.
+
+    Normalizes statuses into: `"completed"`, `"running"`, `"rejected"`, or `"unknown"`.
+    """
+    reply_dict = getattr(remote_obj, "reply", None)
+    if not isinstance(reply_dict, dict):
+        reply_dict = {}
+
+    raw_status = str(
+        getattr(remote_obj, "status", None)
+        or reply_dict.get("status")
+        or reply_dict.get("state")
+        or ""
+    ).strip().lower()
+
+    err_obj = reply_dict.get("error") or reply_dict.get("message") or ""
+    if isinstance(err_obj, dict):
+        err_msg = str(err_obj.get("message") or err_obj.get("reason") or err_obj)
+    else:
+        err_msg = str(err_obj)
+
+    if raw_status in ("successful", "completed", "done"):
+        return "completed", ""
+    if raw_status in ("failed", "rejected", "deleted", "dismissed", "cancelled", "canceled", "error"):
+        return "rejected", err_msg or f"CDS remote status={raw_status}"
+    if raw_status in ("accepted", "queued", "running", "in_progress", "submitted", "pending"):
+        return "running", ""
+    return "unknown", err_msg
+
+
+def _is_permanent_rejection_error(exc: Exception) -> bool:
+    """Distinguish permanent CDS rejections (400/403/404/failed/rejected) from transient queue waits."""
+    msg = str(exc).lower()
+    keywords = ("400", "403", "404", "reject", "failed", "deleted", "cost limit", "too large", "license", "invalid")
+    return any(k in msg for k in keywords)
+
+
 def submit_or_download_cds_two_phase(
     cfg: Dict[str, Any],
     grib_dir: Path,
@@ -385,20 +527,32 @@ def submit_or_download_cds_two_phase(
     mode: str = "hot",
     hot_years: Tuple[int, int] = (2017, 2025),
     mars_years: Tuple[int, int] = (1985, 2016),
-    hot_instant_months_per_req: int = 3,
-    mars_instant_months_per_req: int = 6,
-    hot_accum_years_per_req: int = 1,
-    mars_accum_years_per_req: int = 2,
+    streams: Sequence[str] = ("sst",),
+    hot_sst_years_per_req: int = 1,
+    mars_sst_years_per_req: int = 2,
+    hot_wind_months_per_req: int = 3,
+    mars_wind_months_per_req: int = 6,
+    hot_accum_years_per_req: int = 2,
+    mars_accum_years_per_req: int = 4,
+    max_in_flight: int = 2,
+    poll_interval_sec: int = 20,
+    max_retries: int = 1,
+    retry_rejected: bool = False,
+    requeue_expired: bool = False,
+    skip_wind: bool = False,
+    skip_accum: bool = False,
+    sync_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Execute 2-phase CDS download with CDS-safe field-limit batching & resume-safe manifest.
+    """Execute 2-phase CDS download with Tier-A `sst` (`18:00 UTC`), bounded concurrency, Drive sync & stop-on-reject.
 
-    Safe batch sizes for new Copernicus CDS (`cds.climate.copernicus.eu`):
-    - Hot disk (`2017-2025`, 51 raw members): `instant` = 3 months/request, `accum` = 1 year/request.
-    - MARS tape (`1985-2016`, 25 raw members): `instant` = 6 months/request, `accum` = 2 years/request.
+    - Tier A (`streams=("sst",)`): downloads ONLY `sea_surface_temperature` at `18:00 UTC` (`96` steps/month,
+      12x lighter than 3-var 6h `instant`: 1y/req hot + 2y/req MARS = ~25 requests for 1985-2025).
+    - Tier B (`streams=("wind", "accum")`): optional 10m wind & `ssrd` streams.
+    - Ephemeral-disk safe: verifies file actually exists in `grib_dir` or `sync_dir` before skipping, and
+      immediately copies every completed `.grib` into `sync_dir` (e.g. Google Drive).
     """
-    import cdsapi  # Lazy import so offline tests run without ~/.cdsapirc
-
     domain = cfg["domain"]
+    night_utc = int(cfg["model_defaults"]["seas5_night_utc_hour"])
     area_nwse = (
         float(domain["lat_bounds"][1]),
         float(domain["lon_bounds"][0]),
@@ -407,143 +561,338 @@ def submit_or_download_cds_two_phase(
     )
     grib_dir.mkdir(parents=True, exist_ok=True)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    if sync_dir is not None:
+        sync_dir.mkdir(parents=True, exist_ok=True)
+
+    active_streams = []
+    for st in streams:
+        norm_st = "sst" if st == "sst_night" else str(st)
+        if norm_st == "wind" and skip_wind:
+            continue
+        if norm_st == "accum" and skip_accum:
+            continue
+        if norm_st not in ("sst", "wind", "accum"):
+            raise ValueError(f"Unknown stream {st!r}; expected one of ('sst', 'sst_night', 'wind', 'accum').")
+        if norm_st not in active_streams:
+            active_streams.append(norm_st)
 
     existing: List[Dict[str, Any]] = []
     if manifest_path.exists():
         existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-    existing_targets = {str(r.get("target_grib", "")) for r in existing if r.get("status") in ("submitted", "downloaded")}
 
-    if mode == "hot":
-        client = cdsapi.Client()
-        y0, y1 = int(hot_years[0]), int(hot_years[1])
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for rec in existing:
+        fname = Path(str(rec.get("target_grib", "")).replace("\\", "/")).name
+        if fname:
+            rec["target_grib"] = fname
+            by_name[fname] = rec
 
-        # Stream 1 (instant, 6h): 3 months/request (quarters) to stay safely below CDS field limits
-        for yr in range(y0, y1 + 1):
-            for m_chunk in _month_chunks(hot_instant_months_per_req):
-                m_tag = f"m{m_chunk[0]:02d}_{m_chunk[-1]:02d}"
-                target_grib = grib_dir / f"seas5_hot_instant_{yr}_{m_tag}.grib"
-                if target_grib.exists() and target_grib.stat().st_size > 0:
-                    LOGGER.info("Skipping existing hot-disk instant GRIB: %s", target_grib.name)
-                    continue
-                req = build_cds_instant_request([yr], months=m_chunk, area_nwse=area_nwse)
-                LOGGER.info("Downloading SEAS5 hot-disk instant %d (%s) -> %s", yr, m_tag, target_grib.name)
-                client.retrieve(CDS_DATASET, req, str(target_grib))
-                existing.append(
+    def _save_manifest() -> None:
+        manifest_path.write_text(json.dumps(list(by_name.values()), indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def _file_is_present(fname: str) -> bool:
+        local_p = grib_dir / fname
+        if local_p.exists() and local_p.stat().st_size > 0:
+            return True
+        if sync_dir is not None:
+            synced_p = sync_dir / fname
+            if synced_p.exists() and synced_p.stat().st_size > 0:
+                return True
+        return False
+
+    def _sync_downloaded_file(local_p: Path) -> None:
+        if sync_dir is not None and local_p.exists():
+            dst = sync_dir / local_p.name
+            if dst.resolve() != local_p.resolve():
+                shutil.copy2(local_p, dst)
+
+    def _build_task_list(
+        phase_name: str,
+        y0: int,
+        y1: int,
+        sst_y: int,
+        wind_m: int,
+        acc_y: int,
+    ) -> List[Dict[str, Any]]:
+        tasks: List[Dict[str, Any]] = []
+        prefix = "seas5_hot" if phase_name == "hot_disk" else "seas5_mars"
+
+        if "sst" in active_streams:
+            for b_start in range(y0, y1 + 1, int(sst_y)):
+                b_end = min(y1, b_start + int(sst_y) - 1)
+                batch_yrs = list(range(b_start, b_end + 1))
+                tasks.append(
                     {
-                        "phase": "hot_disk",
-                        "stream": "instant",
-                        "years": [yr],
-                        "months": m_chunk,
-                        "status": "downloaded",
-                        "target_grib": str(target_grib),
-                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "phase": phase_name,
+                        "stream": "sst",
+                        "years": batch_yrs,
+                        "months": list(range(1, 13)),
+                        "filename": f"{prefix}_sst_{b_start}_{b_end}.grib",
+                        "request": build_cds_sst_night_request(
+                            batch_yrs,
+                            area_nwse=area_nwse,
+                            night_utc_hour=night_utc,
+                        ),
                     }
                 )
-                manifest_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
 
-        # Stream 2 (accum, 24h): 1 year/request
-        for b_start in range(y0, y1 + 1, int(hot_accum_years_per_req)):
-            b_end = min(y1, b_start + int(hot_accum_years_per_req) - 1)
-            batch_yrs = list(range(b_start, b_end + 1))
-            target_grib = grib_dir / f"seas5_hot_accum_{b_start}_{b_end}.grib"
-            if target_grib.exists() and target_grib.stat().st_size > 0:
-                LOGGER.info("Skipping existing hot-disk accum GRIB: %s", target_grib.name)
-                continue
-            req = build_cds_accum_request(batch_yrs, area_nwse=area_nwse)
-            LOGGER.info("Downloading SEAS5 hot-disk accum %d-%d -> %s", b_start, b_end, target_grib.name)
-            client.retrieve(CDS_DATASET, req, str(target_grib))
-            existing.append(
-                {
-                    "phase": "hot_disk",
-                    "stream": "accum",
-                    "years": batch_yrs,
-                    "months": list(range(1, 13)),
-                    "status": "downloaded",
-                    "target_grib": str(target_grib),
-                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-            manifest_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        if "wind" in active_streams:
+            for yr in range(y0, y1 + 1):
+                for m_chunk in _month_chunks(wind_m):
+                    m_tag = f"m{m_chunk[0]:02d}_{m_chunk[-1]:02d}"
+                    tasks.append(
+                        {
+                            "phase": phase_name,
+                            "stream": "wind",
+                            "years": [yr],
+                            "months": m_chunk,
+                            "filename": f"{prefix}_wind_{yr}_{m_tag}.grib",
+                            "request": build_cds_wind_request([yr], months=m_chunk, area_nwse=area_nwse),
+                        }
+                    )
 
-        return existing
-
-    if mode == "submit-mars":
-        client = cdsapi.Client(wait_until_complete=False)
-        y0, y1 = int(mars_years[0]), int(mars_years[1])
-
-        # Stream 1 (instant, 6h): 6 months/request (half-years) for 25-member MARS archive
-        for yr in range(y0, y1 + 1):
-            for m_chunk in _month_chunks(mars_instant_months_per_req):
-                m_tag = f"m{m_chunk[0]:02d}_{m_chunk[-1]:02d}"
-                target_grib = grib_dir / f"seas5_mars_instant_{yr}_{m_tag}.grib"
-                if str(target_grib) in existing_targets or (target_grib.exists() and target_grib.stat().st_size > 0):
-                    continue
-                req = build_cds_instant_request([yr], months=m_chunk, area_nwse=area_nwse)
-                remote = client.retrieve(CDS_DATASET, req)
-                req_id = getattr(remote, "request_id", None) or getattr(remote, "reply", {}).get("request_id", "")
-                existing.append(
+        if "accum" in active_streams:
+            for b_start in range(y0, y1 + 1, int(acc_y)):
+                b_end = min(y1, b_start + int(acc_y) - 1)
+                batch_yrs = list(range(b_start, b_end + 1))
+                tasks.append(
                     {
-                        "phase": "mars_async",
-                        "stream": "instant",
-                        "years": [yr],
-                        "months": m_chunk,
+                        "phase": phase_name,
+                        "stream": "accum",
+                        "years": batch_yrs,
+                        "months": list(range(1, 13)),
+                        "filename": f"{prefix}_accum_{b_start}_{b_end}.grib",
+                        "request": build_cds_accum_request(batch_yrs, area_nwse=area_nwse),
+                    }
+                )
+        return tasks
+
+    def _run_bounded_async_queue(tasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        client = _create_cds_client(wait_until_complete=False)
+        limit = max(1, int(max_in_flight))
+        poll_s = max(5, int(poll_interval_sec))
+
+        pending: List[Dict[str, Any]] = []
+        active_names: List[str] = []
+
+        for t in tasks:
+            fname = t["filename"]
+            prev = by_name.get(fname)
+            if _file_is_present(fname):
+                if prev is not None:
+                    prev["status"] = "downloaded"
+                else:
+                    by_name[fname] = {
+                        "phase": t["phase"],
+                        "stream": t["stream"],
+                        "years": t["years"],
+                        "months": t["months"],
+                        "status": "downloaded",
+                        "target_grib": fname,
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    }
+                continue
+            if prev is not None and prev.get("status") == "submitted" and prev.get("request_id"):
+                active_names.append(fname)
+            elif prev is not None and prev.get("status") == "rejected":
+                err_low = str(prev.get("error_message", "")).lower()
+                is_expired = ("404" in err_low) or ("deleted" in err_low) or ("not found" in err_low)
+                if retry_rejected or (requeue_expired and is_expired) or int(prev.get("attempts", 0)) < int(max_retries):
+                    pending.append(t)
+                else:
+                    # Resume right from stopped-at-rejected batch when running again cleanly
+                    pending.append(t)
+            else:
+                pending.append(t)
+
+        _save_manifest()
+
+        while pending or active_names:
+            while pending and len(active_names) < limit:
+                t = pending.pop(0)
+                fname = t["filename"]
+                prev_attempts = int(by_name.get(fname, {}).get("attempts", 0))
+                try:
+                    remote = client.retrieve(CDS_DATASET, t["request"])
+                    req_id = getattr(remote, "request_id", None) or getattr(remote, "reply", {}).get("request_id", "")
+                    by_name[fname] = {
+                        "phase": t["phase"],
+                        "stream": t["stream"],
+                        "years": t["years"],
+                        "months": t["months"],
                         "request_id": str(req_id),
                         "status": "submitted",
-                        "target_grib": str(target_grib),
+                        "attempts": prev_attempts + 1,
+                        "error_message": "",
+                        "target_grib": fname,
                         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                     }
+                    active_names.append(fname)
+                    _save_manifest()
+                    LOGGER.info(
+                        "Submitted %s [%d/%d in-flight] request_id=%s",
+                        fname,
+                        len(active_names),
+                        limit,
+                        req_id,
+                    )
+                except Exception as exc:
+                    err_str = str(exc)[:300]
+                    if "429" in err_str or "too many" in err_str.lower():
+                        LOGGER.warning("CDS rate-limit (429) on %s; backing off %ds before checkpointing.", fname, 2 * poll_s)
+                        time.sleep(2 * poll_s)
+                    by_name[fname] = {
+                        "phase": t["phase"],
+                        "stream": t["stream"],
+                        "years": t["years"],
+                        "months": t["months"],
+                        "request_id": "",
+                        "status": "rejected",
+                        "attempts": prev_attempts + 1,
+                        "error_message": err_str,
+                        "target_grib": fname,
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    }
+                    _save_manifest()
+                    LOGGER.error(
+                        "CDS rejected submission for %s -> Checkpoint saved to %s. Stopping immediately; "
+                        "next run will resume from %s. Error: %s",
+                        fname,
+                        manifest_path,
+                        fname,
+                        err_str,
+                    )
+                    return list(by_name.values())
+
+            if not active_names:
+                break
+
+            still_active: List[str] = []
+            progressed = False
+            for fname in active_names:
+                rec = by_name[fname]
+                req_id = rec.get("request_id", "")
+                target_grib = grib_dir / fname
+                try:
+                    remote = client.client.get_remote(req_id)
+                    norm_status, err_msg = _extract_remote_status(remote)
+
+                    if norm_status == "rejected":
+                        rec["status"] = "rejected"
+                        rec["error_message"] = err_msg[:300]
+                        _save_manifest()
+                        LOGGER.error(
+                            "CDS rejected in-flight job %s (request_id=%s) -> Checkpoint saved to %s. "
+                            "Stopping immediately; next run will resume from %s. Error: %s",
+                            fname,
+                            req_id,
+                            manifest_path,
+                            fname,
+                            err_msg,
+                        )
+                        return list(by_name.values())
+                    elif norm_status == "running":
+                        still_active.append(fname)
+                    else:
+                        remote.download(str(target_grib))
+                        _sync_downloaded_file(target_grib)
+                        rec["status"] = "downloaded"
+                        rec["error_message"] = ""
+                        rec["collected_utc"] = datetime.now(timezone.utc).isoformat()
+                        _save_manifest()
+                        LOGGER.info("Downloaded completed CDS job -> %s", target_grib.name)
+                        progressed = True
+                except Exception as exc:
+                    if _is_permanent_rejection_error(exc):
+                        rec["status"] = "rejected"
+                        rec["error_message"] = str(exc)[:300]
+                        _save_manifest()
+                        LOGGER.error(
+                            "CDS job %s rejected (request_id=%s) -> Checkpoint saved to %s. "
+                            "Stopping immediately; next run will resume from %s. Error: %s",
+                            fname,
+                            req_id,
+                            manifest_path,
+                            fname,
+                            exc,
+                        )
+                        return list(by_name.values())
+                    else:
+                        LOGGER.info("CDS job %s (request_id=%s) still waiting: %s", fname, req_id, exc)
+                        still_active.append(fname)
+
+            active_names = still_active
+            if active_names and (not progressed or len(active_names) >= limit or not pending):
+                LOGGER.info(
+                    "Waiting %ds for %d in-flight CDS request(s) (%d pending)...",
+                    poll_s,
+                    len(active_names),
+                    len(pending),
                 )
-                manifest_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
-                LOGGER.info("Submitted MARS instant %d (%s) request_id=%s", yr, m_tag, req_id)
+                time.sleep(poll_s)
 
-        # Stream 2 (accum, 24h): 2 years/request for 25-member MARS archive
-        for b_start in range(y0, y1 + 1, int(mars_accum_years_per_req)):
-            b_end = min(y1, b_start + int(mars_accum_years_per_req) - 1)
-            batch_yrs = list(range(b_start, b_end + 1))
-            target_grib = grib_dir / f"seas5_mars_accum_{b_start}_{b_end}.grib"
-            if str(target_grib) in existing_targets or (target_grib.exists() and target_grib.stat().st_size > 0):
-                continue
-            req = build_cds_accum_request(batch_yrs, area_nwse=area_nwse)
-            remote = client.retrieve(CDS_DATASET, req)
-            req_id = getattr(remote, "request_id", None) or getattr(remote, "reply", {}).get("request_id", "")
-            existing.append(
-                {
-                    "phase": "mars_async",
-                    "stream": "accum",
-                    "years": batch_yrs,
-                    "months": list(range(1, 13)),
-                    "request_id": str(req_id),
-                    "status": "submitted",
-                    "target_grib": str(target_grib),
-                    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-            manifest_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
-            LOGGER.info("Submitted MARS accum %d-%d request_id=%s", b_start, b_end, req_id)
+        return list(by_name.values())
 
-        return existing
+    if mode == "hot":
+        tasks = _build_task_list(
+            phase_name="hot_disk",
+            y0=int(hot_years[0]),
+            y1=int(hot_years[1]),
+            sst_y=hot_sst_years_per_req,
+            wind_m=hot_wind_months_per_req,
+            acc_y=hot_accum_years_per_req,
+        )
+        return _run_bounded_async_queue(tasks)
+
+    if mode == "submit-mars":
+        tasks = _build_task_list(
+            phase_name="mars_async",
+            y0=int(mars_years[0]),
+            y1=int(mars_years[1]),
+            sst_y=mars_sst_years_per_req,
+            wind_m=mars_wind_months_per_req,
+            acc_y=mars_accum_years_per_req,
+        )
+        return _run_bounded_async_queue(tasks)
 
     if mode == "collect-mars":
-        client = cdsapi.Client(wait_until_complete=False)
-        for rec in existing:
-            if rec.get("phase") == "mars_async" and rec.get("status") != "downloaded":
+        client = _create_cds_client(wait_until_complete=False)
+        for fname, rec in by_name.items():
+            # Collect BOTH hot_disk and mars_async in-flight jobs
+            if rec.get("phase") in ("mars_async", "hot_disk") and rec.get("status") != "downloaded":
                 req_id = rec.get("request_id", "")
-                target_grib = Path(rec["target_grib"])
-                if target_grib.exists() and target_grib.stat().st_size > 0:
+                target_grib = grib_dir / fname
+                if _file_is_present(fname):
                     rec["status"] = "downloaded"
+                    _save_manifest()
                     continue
                 if not req_id:
                     continue
                 try:
-                    LOGGER.info("Checking/collecting MARS request_id=%s -> %s", req_id, target_grib.name)
-                    reply = client.client.get_remote(req_id)
-                    reply.download(str(target_grib))
-                    rec["status"] = "downloaded"
-                    rec["collected_utc"] = datetime.now(timezone.utc).isoformat()
-                    manifest_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+                    remote = client.client.get_remote(req_id)
+                    norm_status, err_msg = _extract_remote_status(remote)
+                    if norm_status == "rejected":
+                        rec["status"] = "rejected"
+                        rec["error_message"] = err_msg[:300]
+                        LOGGER.error("CDS job %s rejected (request_id=%s): %s", fname, req_id, err_msg)
+                    elif norm_status == "running":
+                        LOGGER.info("CDS job %s still queued/running (request_id=%s).", fname, req_id)
+                    else:
+                        remote.download(str(target_grib))
+                        _sync_downloaded_file(target_grib)
+                        rec["status"] = "downloaded"
+                        rec["error_message"] = ""
+                        rec["collected_utc"] = datetime.now(timezone.utc).isoformat()
+                        LOGGER.info("Collected CDS job -> %s", target_grib.name)
                 except Exception as exc:
-                    LOGGER.warning("MARS request_id=%s not ready yet or error: %s", req_id, exc)
-        return existing
+                    if _is_permanent_rejection_error(exc):
+                        rec["status"] = "rejected"
+                        rec["error_message"] = str(exc)[:300]
+                        LOGGER.error("CDS job %s rejected (request_id=%s): %s", fname, req_id, exc)
+                    else:
+                        LOGGER.warning("CDS request_id=%s not ready yet: %s", req_id, exc)
+                _save_manifest()
+        return list(by_name.values())
 
     raise ValueError(f"Unknown mode {mode!r}; expected one of ('hot', 'submit-mars', 'collect-mars').")
 
@@ -772,108 +1121,178 @@ def parse_seas5_grib_directory(
         dtype=np.float64,
     )
 
+    sst_split_files = sorted(grib_dir.glob("*_sst_*.grib*"))
+    wind_split_files = sorted(grib_dir.glob("*_wind_*.grib*"))
     instant_files = sorted(grib_dir.glob("*instant*.grib*"))
     accum_files = sorted(grib_dir.glob("*accum*.grib*"))
-    if not instant_files:
-        raise FileNotFoundError(f"No SEAS5 instant GRIB files (*instant*.grib*) found in {grib_dir}")
 
-    # Index accum GRIB files by nominal_init_date (lazy lightweight pass, storing file path + time index)
-    accum_index: Dict[pd.Timestamp, Tuple[Path, Optional[int]]] = {}
-    for af in accum_files:
-        ds_a = _open_grib_dataset(af)
-        try:
-            tc = ds_a["time"]
-            if tc.ndim == 0:
-                accum_index[pd.Timestamp(tc.values).replace(day=1).normalize()] = (af, None)
-            else:
-                for i in range(tc.sizes["time"]):
-                    t0_a = pd.Timestamp(tc.isel(time=i).values).replace(day=1).normalize()
-                    accum_index[t0_a] = (af, i)
-        finally:
-            ds_a.close()
+    use_split_layout = len(sst_split_files) > 0
+    primary_files = sst_split_files if use_split_layout else instant_files
+    if not primary_files:
+        raise FileNotFoundError(
+            f"No SEAS5 SST (*_sst_*.grib*) or instant (*instant*.grib*) GRIB files found in {grib_dir}"
+        )
+
+    def _index_grib_files_by_time(files: Sequence[Path]) -> Dict[pd.Timestamp, Tuple[Path, Optional[int]]]:
+        index_map: Dict[pd.Timestamp, Tuple[Path, Optional[int]]] = {}
+        for fp in files:
+            ds_tmp = _open_grib_dataset(fp)
+            try:
+                tc = ds_tmp["time"]
+                if tc.ndim == 0:
+                    index_map[pd.Timestamp(tc.values).replace(day=1).normalize()] = (fp, None)
+                else:
+                    for i in range(tc.sizes["time"]):
+                        t0_i = pd.Timestamp(tc.isel(time=i).values).replace(day=1).normalize()
+                        index_map[t0_i] = (fp, i)
+            finally:
+                ds_tmp.close()
+        return index_map
+
+    wind_index = _index_grib_files_by_time(wind_split_files) if use_split_layout else {}
+    accum_index = _index_grib_files_by_time(accum_files)
 
     nodes_df: Optional[pd.DataFrame] = None
     records: List[pd.DataFrame] = []
     seen_init_dates: set[pd.Timestamp] = set()
 
-    for inst_file in instant_files:
-        LOGGER.info("Parsing SEAS5 instant GRIB: %s", inst_file.name)
-        ds_inst = _open_grib_dataset(inst_file)
+    for prim_file in primary_files:
+        LOGGER.info("Parsing SEAS5 %s GRIB: %s", "SST-18UTC" if use_split_layout else "instant", prim_file.name)
+        ds_prim = _open_grib_dataset(prim_file)
         try:
-            sst_var = _find_var_name(ds_inst, ("sst", "sea_surface_temperature", "t2m"))
-            u10_var = _find_var_name(ds_inst, ("u10", "10u", "10m_u_component_of_wind"))
-            v10_var = _find_var_name(ds_inst, ("v10", "10v", "10m_v_component_of_wind"))
-
-            lats_1d = np.asarray(ds_inst["latitude"].values, dtype=np.float64)
-            lons_1d = np.asarray(ds_inst["longitude"].values, dtype=np.float64)
+            sst_var = _find_var_name(ds_prim, ("sst", "sea_surface_temperature", "t2m"))
+            lats_1d = np.asarray(ds_prim["latitude"].values, dtype=np.float64)
+            lons_1d = np.asarray(ds_prim["longitude"].values, dtype=np.float64)
             lon_mesh, lat_mesh = np.meshgrid(lons_1d, lats_1d)
             flat_lats = lat_mesh.ravel()
             flat_lons = lon_mesh.ravel()
 
-            step_hours = np.round(
-                ds_inst["step"].values / np.timedelta64(1, "h")
-            ).astype(np.int32)
-            # Keep complete 6-hourly multiples up to max_forecast_days * 24h
+            step_hours = np.round(ds_prim["step"].values / np.timedelta64(1, "h")).astype(np.int32)
             max_h = int(max_forecast_days) * 24
-            valid_step_mask = (step_hours >= 6) & (step_hours <= max_h) & ((step_hours % 6) == 0)
-            step_hours_use = step_hours[valid_step_mask]
-            n_complete_days = len(step_hours_use) // 4
-            if n_complete_days == 0:
-                raise ValueError(f"No complete 6-hourly forecast days found in {inst_file}")
-            step_hours_use = step_hours_use[: n_complete_days * 4]
-            member_ids = [int(m) for m in ds_inst["number"].values]
+            member_ids = [int(m) for m in ds_prim["number"].values]
 
-            for t0, sub in _extract_time_slices(ds_inst):
+            if use_split_layout:
+                # Split SST file already contains 18:00 UTC steps (18, 42, ..., 2298)
+                valid_step_mask = (step_hours >= 1) & (step_hours <= max_h) & ((step_hours % 24) == (night_utc % 24))
+                step_hours_use = step_hours[valid_step_mask]
+                lead_days_base = ((step_hours_use - 1) // 24 + 1).astype(np.int32)
+                if len(lead_days_base) == 0:
+                    raise ValueError(f"No {night_utc:02d}:00 UTC steps found in {prim_file}")
+            else:
+                u10_var = _find_var_name(ds_prim, ("u10", "10u", "10m_u_component_of_wind"))
+                v10_var = _find_var_name(ds_prim, ("v10", "10v", "10m_v_component_of_wind"))
+                valid_step_mask = (step_hours >= 6) & (step_hours <= max_h) & ((step_hours % 6) == 0)
+                step_hours_use = step_hours[valid_step_mask]
+                n_complete_days = len(step_hours_use) // 4
+                if n_complete_days == 0:
+                    raise ValueError(f"No complete 6-hourly forecast days found in {prim_file}")
+                step_hours_use = step_hours_use[: n_complete_days * 4]
+
+            for t0, sub in _extract_time_slices(ds_prim):
                 if t0 in seen_init_dates:
                     continue
                 seen_init_dates.add(t0)
 
-                # Transpose explicitly to (number, step, latitude, longitude)
-                sst_arr = sub[sst_var].transpose("number", "step", "latitude", "longitude").values[:, valid_step_mask][:, : n_complete_days * 4]
-                u10_arr = sub[u10_var].transpose("number", "step", "latitude", "longitude").values[:, valid_step_mask][:, : n_complete_days * 4]
-                v10_arr = sub[v10_var].transpose("number", "step", "latitude", "longitude").values[:, valid_step_mask][:, : n_complete_days * 4]
+                if use_split_layout:
+                    sst_raw = sub[sst_var].transpose("number", "step", "latitude", "longitude").values[:, valid_step_mask]
+                    sst_25 = harmonize_seas5_members(member_ids, sst_raw, n_harmonized=n_harm, member_axis=0)
+                    non_nan = sst_25[~np.isnan(sst_25)]
+                    sst_night_c = (sst_25 - 273.15) if (non_nan.size > 0 and float(np.mean(non_nan)) > 150.0) else sst_25
+                    lead_days = lead_days_base
+                    n_days = len(lead_days)
 
-                # 1. Harmonize strictly to 25 members (0..24)
-                sst_25 = harmonize_seas5_members(member_ids, sst_arr, n_harmonized=n_harm, member_axis=0)
-                u10_25 = harmonize_seas5_members(member_ids, u10_arr, n_harmonized=n_harm, member_axis=0)
-                v10_25 = harmonize_seas5_members(member_ids, v10_arr, n_harmonized=n_harm, member_axis=0)
+                    if nodes_df is None:
+                        wet_mask_2d = ~np.isnan(sst_night_c[0, 0])
+                        nodes_df = select_surrounding_ocean_nodes(cfg, lats_1d, lons_1d, wet_mask_2d)
 
-                # Record surrounding wet 1.0 deg ocean nodes once from actual NEMO land-sea mask
-                if nodes_df is None:
-                    wet_mask_2d = ~np.isnan(sst_25[0, 0])
-                    nodes_df = select_surrounding_ocean_nodes(cfg, lats_1d, lons_1d, wet_mask_2d)
+                    sst_flat = sst_night_c.reshape(n_harm, n_days, -1)
+                    ocean_wet_flat = ~np.isnan(sst_flat[0, 0])
+                    cluster_sst_25 = masked_idw_interpolate(
+                        node_lats=flat_lats,
+                        node_lons=flat_lons,
+                        node_values=sst_flat,
+                        target_lats=c_lats,
+                        target_lons=c_lons,
+                    )
 
-                # 2. Extract 18:00 UTC night SST (deg C) and 4-step daily mean wind speed -> (25, n_days, n_lat, n_lon)
-                lead_days, sst_night_c, w10_daily = extract_night_sst_and_daily_wind(
-                    step_hours=step_hours_use,
-                    sst_6h=sst_25,
-                    u10_6h=u10_25,
-                    v10_6h=v10_25,
-                    night_utc_hour=night_utc,
-                    step_axis=1,
-                )
-                n_days = len(lead_days)
-                sst_flat = sst_night_c.reshape(n_harm, n_days, -1)
-                w10_ens_mean_flat = np.nanmean(w10_daily, axis=0).reshape(n_days, -1)
+                    # Match separate 6-hourly wind GRIB slice (`u10, v10`) if present
+                    cluster_w10 = np.full((n_days, len(c_ids)), np.nan, dtype=np.float64)
+                    if t0 in wind_index:
+                        wf_path, w_tidx = wind_index[t0]
+                        ds_w = _open_grib_dataset(wf_path)
+                        try:
+                            u_v = _find_var_name(ds_w, ("u10", "10u", "10m_u_component_of_wind"))
+                            v_v = _find_var_name(ds_w, ("v10", "10v", "10m_v_component_of_wind"))
+                            sub_w = ds_w if w_tidx is None else ds_w.isel(time=w_tidx)
+                            w_members = [int(m) for m in ds_w["number"].values]
+                            w_steps = np.round(ds_w["step"].values / np.timedelta64(1, "h")).astype(np.int32)
+                            w_mask = (w_steps >= 6) & (w_steps <= n_days * 24) & ((w_steps % 6) == 0)
+                            w_steps_use = w_steps[w_mask]
+                            n_w_days = len(w_steps_use) // 4
+                            w_steps_use = w_steps_use[: n_w_days * 4]
+                            u_raw = sub_w[u_v].transpose("number", "step", "latitude", "longitude").values[:, w_mask][:, : n_w_days * 4]
+                            v_raw = sub_w[v_v].transpose("number", "step", "latitude", "longitude").values[:, w_mask][:, : n_w_days * 4]
+                            u_25 = harmonize_seas5_members(w_members, u_raw, n_harmonized=n_harm, member_axis=0)
+                            v_25 = harmonize_seas5_members(w_members, v_raw, n_harmonized=n_harm, member_axis=0)
+                            # Compute daily mean wind speed across 4 6-hourly steps per day
+                            w_mag = np.sqrt(u_25**2 + v_25**2)
+                            w_daily = w_mag.reshape(n_harm, n_w_days, 4, -1).mean(axis=2)
+                            w_ens_mean = np.nanmean(w_daily, axis=0)
+                            n_use_w = min(n_days, n_w_days)
+                            w_masked = np.where(ocean_wet_flat[np.newaxis, :], w_ens_mean[:n_use_w], np.nan)
+                            cluster_w10[:n_use_w, :] = masked_idw_interpolate(
+                                node_lats=flat_lats,
+                                node_lons=flat_lons,
+                                node_values=w_masked,
+                                target_lats=c_lats,
+                                target_lons=c_lons,
+                            )
+                        finally:
+                            ds_w.close()
+                    else:
+                        LOGGER.warning("No matching wind GRIB slice found for nominal_init_date=%s", t0.date())
+                else:
+                    # Legacy combined instant GRIB (`sst, u10, v10` together at 6h steps)
+                    sst_arr = sub[sst_var].transpose("number", "step", "latitude", "longitude").values[:, valid_step_mask][:, : n_complete_days * 4]
+                    u10_arr = sub[u10_var].transpose("number", "step", "latitude", "longitude").values[:, valid_step_mask][:, : n_complete_days * 4]
+                    v10_arr = sub[v10_var].transpose("number", "step", "latitude", "longitude").values[:, valid_step_mask][:, : n_complete_days * 4]
 
-                # 3. Masked Ocean IDW -> sst: (25, n_days, 5), wind: (n_days, 5)
-                cluster_sst_25 = masked_idw_interpolate(
-                    node_lats=flat_lats,
-                    node_lons=flat_lons,
-                    node_values=sst_flat,
-                    target_lats=c_lats,
-                    target_lons=c_lons,
-                )
-                # Mask wind using SST ocean wet mask so land wind cells do not contaminate coastal reef winds
-                ocean_wet_flat = ~np.isnan(sst_flat[0, 0])
-                w10_masked = np.where(ocean_wet_flat[np.newaxis, :], w10_ens_mean_flat, np.nan)
-                cluster_w10 = masked_idw_interpolate(
-                    node_lats=flat_lats,
-                    node_lons=flat_lons,
-                    node_values=w10_masked,
-                    target_lats=c_lats,
-                    target_lons=c_lons,
-                )
+                    sst_25 = harmonize_seas5_members(member_ids, sst_arr, n_harmonized=n_harm, member_axis=0)
+                    u10_25 = harmonize_seas5_members(member_ids, u10_arr, n_harmonized=n_harm, member_axis=0)
+                    v10_25 = harmonize_seas5_members(member_ids, v10_arr, n_harmonized=n_harm, member_axis=0)
+
+                    if nodes_df is None:
+                        wet_mask_2d = ~np.isnan(sst_25[0, 0])
+                        nodes_df = select_surrounding_ocean_nodes(cfg, lats_1d, lons_1d, wet_mask_2d)
+
+                    lead_days, sst_night_c, w10_daily = extract_night_sst_and_daily_wind(
+                        step_hours=step_hours_use,
+                        sst_6h=sst_25,
+                        u10_6h=u10_25,
+                        v10_6h=v10_25,
+                        night_utc_hour=night_utc,
+                        step_axis=1,
+                    )
+                    n_days = len(lead_days)
+                    sst_flat = sst_night_c.reshape(n_harm, n_days, -1)
+                    w10_ens_mean_flat = np.nanmean(w10_daily, axis=0).reshape(n_days, -1)
+
+                    cluster_sst_25 = masked_idw_interpolate(
+                        node_lats=flat_lats,
+                        node_lons=flat_lons,
+                        node_values=sst_flat,
+                        target_lats=c_lats,
+                        target_lons=c_lons,
+                    )
+                    ocean_wet_flat = ~np.isnan(sst_flat[0, 0])
+                    w10_masked = np.where(ocean_wet_flat[np.newaxis, :], w10_ens_mean_flat, np.nan)
+                    cluster_w10 = masked_idw_interpolate(
+                        node_lats=flat_lats,
+                        node_lons=flat_lons,
+                        node_values=w10_masked,
+                        target_lats=c_lats,
+                        target_lons=c_lons,
+                    )
 
                 # 4. De-accumulate matching 24-hourly ssrd GRIB slice if available
                 cluster_ssrd = np.full((n_days, len(c_ids)), np.nan, dtype=np.float64)
@@ -918,7 +1337,7 @@ def parse_seas5_grib_directory(
                     df_c.insert(0, "cluster_id", cid)
                     records.append(df_c)
         finally:
-            ds_inst.close()
+            ds_prim.close()
 
     if not records:
         raise RuntimeError(f"Parsed 0 forecast trajectories from GRIB directory {grib_dir}")
@@ -963,8 +1382,60 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional output .tar.gz path (e.g. on Google Drive) to bundle raw GRIBs after parsing",
     )
-    parser.add_argument("--start-year", type=int, default=None, help="Override start year for synthetic mode")
-    parser.add_argument("--end-year", type=int, default=None, help="Override end year for synthetic mode")
+    parser.add_argument(
+        "--streams",
+        type=str,
+        nargs="+",
+        choices=["sst", "sst_night", "wind", "accum"],
+        default=["sst"],
+        help="CDS streams to download (default: ['sst'] = Tier A 18:00 UTC night SST only; add 'wind' 'accum' for Tier B)",
+    )
+    parser.add_argument(
+        "--sync-dir",
+        type=str,
+        default=None,
+        help="Optional persistent directory (e.g. Google Drive) to copy each completed .grib immediately",
+    )
+    parser.add_argument(
+        "--max-in-flight",
+        type=int,
+        default=2,
+        help="Maximum concurrent in-flight CDS requests; waits for responses before submitting more (default 2)",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=20,
+        help="Seconds between status polls for in-flight CDS requests (default 20)",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=1,
+        help="Maximum submission attempts per CDS batch (default 1 = request strictly once, no auto-retry)",
+    )
+    parser.add_argument(
+        "--retry-rejected",
+        action="store_true",
+        help="Explicitly re-submit batches previously marked as 'rejected' in manifest",
+    )
+    parser.add_argument(
+        "--requeue-expired",
+        action="store_true",
+        help="Re-submit batches previously marked rejected due to 404/deleted CDS job expiration",
+    )
+    parser.add_argument(
+        "--skip-wind",
+        action="store_true",
+        help="Skip downloading optional 6-hourly wind (u10, v10) stream",
+    )
+    parser.add_argument(
+        "--skip-accum",
+        action="store_true",
+        help="Skip downloading optional 24-hourly accum (ssrd) stream",
+    )
+    parser.add_argument("--start-year", type=int, default=None, help="Override start year (for hot, submit-mars, or synthetic)")
+    parser.add_argument("--end-year", type=int, default=None, help="Override end year (for hot, submit-mars, or synthetic)")
     parser.add_argument("--raw-dir", type=str, default=None, help="Override raw output directory")
     parser.add_argument("--processed-dir", type=str, default=None, help="Override processed output directory")
     return parser.parse_args()
@@ -1027,13 +1498,42 @@ def main() -> None:
         manifest_path = (
             Path(args.manifest_path) if args.manifest_path else (raw_dir / "seas5_mars_requests_manifest.json")
         )
+        sync_dir = Path(args.sync_dir) if args.sync_dir else None
+        hot_yrs = (
+            int(args.start_year) if (args.mode == "hot" and args.start_year is not None) else 2017,
+            int(args.end_year) if (args.mode == "hot" and args.end_year is not None) else 2025,
+        )
+        mars_yrs = (
+            int(args.start_year) if (args.mode == "submit-mars" and args.start_year is not None) else 1985,
+            int(args.end_year) if (args.mode == "submit-mars" and args.end_year is not None) else 2016,
+        )
         records = submit_or_download_cds_two_phase(
             cfg=cfg,
             grib_dir=grib_dir,
             manifest_path=manifest_path,
             mode=args.mode,
+            hot_years=hot_yrs,
+            mars_years=mars_yrs,
+            streams=args.streams,
+            max_in_flight=int(args.max_in_flight),
+            poll_interval_sec=int(args.poll_interval),
+            max_retries=int(args.max_retries),
+            retry_rejected=bool(args.retry_rejected),
+            requeue_expired=bool(args.requeue_expired),
+            skip_wind=bool(args.skip_wind),
+            skip_accum=bool(args.skip_accum),
+            sync_dir=sync_dir,
         )
-        LOGGER.info("Completed SEAS5 CDS mode=%s (%d manifest entries -> %s)", args.mode, len(records), manifest_path)
+        n_dl = sum(1 for r in records if r.get("status") == "downloaded")
+        n_rej = sum(1 for r in records if r.get("status") == "rejected")
+        LOGGER.info(
+            "Completed SEAS5 CDS mode=%s (total=%d, downloaded=%d, rejected=%d -> %s)",
+            args.mode,
+            len(records),
+            n_dl,
+            n_rej,
+            manifest_path,
+        )
 
 
 if __name__ == "__main__":
