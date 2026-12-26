@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -259,6 +260,27 @@ def _read_erddap_csv_with_retry(
     raise RuntimeError(f"ERDDAP download failed after {max_retries} attempts for {url}") from last_exc
 
 
+def _resolve_target_clusters(
+    domain_clusters: Dict[str, Any],
+    clusters: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Filter `domain_clusters` by an optional list/comma-separated subset of cluster IDs."""
+    if not clusters:
+        return domain_clusters
+    requested: List[str] = []
+    for item in clusters:
+        for part in str(item).split(","):
+            cid = part.strip()
+            if cid and cid not in requested:
+                requested.append(cid)
+    unknown = [cid for cid in requested if cid not in domain_clusters]
+    if unknown:
+        raise ValueError(
+            f"Unknown cluster(s): {unknown}. Valid clusters: {list(domain_clusters.keys())}"
+        )
+    return {cid: domain_clusters[cid] for cid in requested}
+
+
 def fetch_crw_erddap_for_clusters(
     cfg: Dict[str, Any],
     cache_dir: Path,
@@ -266,6 +288,8 @@ def fetch_crw_erddap_for_clusters(
     dataset_id: str = DEFAULT_CRW_DATASET_ID,
     start_year: Optional[int] = None,
     end_year: Optional[int] = None,
+    clusters: Optional[Sequence[str]] = None,
+    download_only: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Download NOAA CRW v3.1 cluster subsets year-by-year with auto-clamped ERDDAP bounds & fallback."""
     domain = cfg["domain"]
@@ -274,8 +298,11 @@ def fetch_crw_erddap_for_clusters(
     t_cfg = cfg["temporal_protocol"]
     y_start = int(start_year if start_year is not None else t_cfg["start_year"])
     y_end = int(end_year if end_year is not None else t_cfg["end_year"])
+    if y_start > y_end:
+        raise ValueError(f"start_year ({y_start}) must be <= end_year ({y_end}).")
     hs_thresh = float(t_cfg["hotspot_threshold_c"])
     dhw_win = int(t_cfg["dhw_window_days"])
+    target_clusters = _resolve_target_clusters(domain["clusters"], clusters)
 
     # Auto-detect live ERDDAP server bounds & latitude ordering (CoastWatch primary, PacIOOS fallback)
     endpoints = [(erddap_base, dataset_id)] + [
@@ -316,7 +343,7 @@ def fetch_crw_erddap_for_clusters(
     cluster_frames: List[pd.DataFrame] = []
     pixel_records: List[pd.DataFrame] = []
 
-    for cluster_id, c_info in domain["clusters"].items():
+    for cluster_id, c_info in target_clusters.items():
         lat_r = (float(c_info["lat_range"][0]), float(c_info["lat_range"][1]))
         lon_r = (float(c_info["lon_range"][0]), float(c_info["lon_range"][1]))
         if lat_r[0] < lat_bounds[0] or lat_r[1] > lat_bounds[1] or lon_r[0] < lon_bounds[0] or lon_r[1] > lon_bounds[1]:
@@ -333,8 +360,11 @@ def fetch_crw_erddap_for_clusters(
                 continue
 
             chunk_file = cache_dir / f"crw_{cluster_id}_{year}.parquet"
-            if chunk_file.exists():
-                yearly_chunks.append(pd.read_parquet(chunk_file))
+            if chunk_file.exists() and chunk_file.stat().st_size > 0:
+                if not download_only:
+                    yearly_chunks.append(pd.read_parquet(chunk_file))
+                else:
+                    LOGGER.info("Cache already exists (skipping): %s", chunk_file.name)
                 continue
 
             url = build_erddap_csv_url(
@@ -358,8 +388,15 @@ def fetch_crw_erddap_for_clusters(
             raw_df.columns = [c.strip() for c in raw_df.columns]
             raw_df["date"] = pd.to_datetime(raw_df["time"]).dt.tz_localize(None).dt.normalize()
             raw_df = raw_df.dropna(subset=["CRW_SST"]).copy()
-            raw_df.to_parquet(chunk_file, compression="snappy", index=False)
-            yearly_chunks.append(raw_df)
+            tmp_file = cache_dir / f".{chunk_file.name}.{os.getpid()}.tmp"
+            raw_df.to_parquet(tmp_file, compression="snappy", index=False)
+            os.replace(tmp_file, chunk_file)
+            if not download_only:
+                yearly_chunks.append(raw_df)
+
+        if download_only:
+            LOGGER.info("Finished caching CRW %s (%d..%d) -> %s", cluster_id, y_start, y_end, cache_dir)
+            continue
 
         full_px = pd.concat(yearly_chunks, ignore_index=True)
         full_px["pixel_key"] = (
@@ -423,6 +460,9 @@ def fetch_crw_erddap_for_clusters(
         )
         cluster_frames.append(cluster_df)
 
+    if download_only:
+        return pd.DataFrame(), pd.DataFrame()
+
     all_clusters = pd.concat(cluster_frames, ignore_index=True).sort_values(["cluster_id", "date"]).reset_index(drop=True)
     all_pixels = pd.concat(pixel_records, ignore_index=True)
     return all_clusters, all_pixels
@@ -434,6 +474,7 @@ def generate_synthetic_crw_for_clusters(
     start_year: Optional[int] = None,
     end_year: Optional[int] = None,
     n_pixels_per_cluster: int = 12,
+    clusters: Optional[Sequence[str]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Generate physically realistic synthetic daily 0.05 deg reef-pixel CRW data for offline testing & CI."""
     set_all_seeds(seed)
@@ -466,7 +507,8 @@ def generate_synthetic_crw_for_clusters(
         "shelf_southern": 29.7,
     }
 
-    for cluster_id, c_info in domain["clusters"].items():
+    target_clusters = _resolve_target_clusters(domain["clusters"], clusters)
+    for cluster_id, c_info in target_clusters.items():
         lat_r = c_info["lat_range"]
         lon_r = c_info["lon_range"]
         regime = c_info["regime"]
@@ -538,8 +580,24 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Download and aggregate NOAA CRW v3.1 for 5 SCS reef clusters.")
     parser.add_argument("--config", type=str, default=None, help="Path to configs/scs_domain.yaml")
     parser.add_argument("--seed", type=int, default=42, help="Deterministic random seed")
-    parser.add_argument("--start-year", type=int, default=None, help="Override start year")
-    parser.add_argument("--end-year", type=int, default=None, help="Override end year")
+    parser.add_argument("--start-year", "--start_year", dest="start_year", type=int, default=None, help="Override start year (e.g. 1985)")
+    parser.add_argument("--end-year", "--end_year", dest="end_year", type=int, default=None, help="Override end year (e.g. 2025)")
+    parser.add_argument(
+        "--clusters",
+        nargs="+",
+        default=None,
+        help=(
+            "Subset of reef clusters to download/aggregate (space or comma separated), e.g. "
+            "--clusters cu_lao_cham_ly_son nha_trang_ninh_thuan con_dao"
+        ),
+    )
+    parser.add_argument(
+        "--download-only",
+        "--download_only",
+        dest="download_only",
+        action="store_true",
+        help="Only download yearly cache files into crw_yearly_cache/ without overwriting final aggregated Parquets (safe for parallel workers).",
+    )
     parser.add_argument(
         "--synthetic",
         action="store_true",
@@ -565,6 +623,7 @@ def main() -> None:
             seed=seed,
             start_year=args.start_year,
             end_year=args.end_year,
+            clusters=args.clusters,
         )
     else:
         clusters_df, pixels_df = fetch_crw_erddap_for_clusters(
@@ -572,7 +631,13 @@ def main() -> None:
             cache_dir=raw_dir / "crw_yearly_cache",
             start_year=args.start_year,
             end_year=args.end_year,
+            clusters=args.clusters,
+            download_only=args.download_only,
         )
+
+    if args.download_only:
+        LOGGER.info("Download-only mode complete; yearly cache updated in %s", raw_dir / "crw_yearly_cache")
+        return
 
     clusters_out = raw_dir / "crw_clusters_daily.parquet"
     pixels_out = raw_dir / "crw_reef_pixels.parquet"
