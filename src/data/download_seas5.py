@@ -1126,11 +1126,18 @@ def parse_seas5_grib_directory(
     instant_files = sorted(grib_dir.glob("*instant*.grib*"))
     accum_files = sorted(grib_dir.glob("*accum*.grib*"))
 
+    if not sst_split_files and not instant_files:
+        # Fallback for manually downloaded CDS web GRIBs with random hash filenames (e.g. 6854edbe...grib)
+        sst_split_files = sorted(
+            p for p in grib_dir.glob("*.grib*")
+            if ("_wind_" not in p.name) and ("_accum_" not in p.name) and (not p.name.endswith(".idx"))
+        )
+
     use_split_layout = len(sst_split_files) > 0
     primary_files = sst_split_files if use_split_layout else instant_files
     if not primary_files:
         raise FileNotFoundError(
-            f"No SEAS5 SST (*_sst_*.grib*) or instant (*instant*.grib*) GRIB files found in {grib_dir}"
+            f"No SEAS5 SST (*_sst_*.grib*, *.grib*) or instant (*instant*.grib*) GRIB files found in {grib_dir}"
         )
 
     def _index_grib_files_by_time(files: Sequence[Path]) -> Dict[pd.Timestamp, Tuple[Path, Optional[int]]]:
