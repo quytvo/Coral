@@ -228,6 +228,7 @@ def audit_pre_crw_cache(cfg: Dict[str, Any], raw_dir: Path) -> List[AuditCheck]:
     n_present = 0
 
     for cid, c_info in clusters.items():
+        LOGGER.info("[Gate 1 | CRW] Auditing cluster '%s' (%d..%d)...", cid, y_start, y_end)
         lat_lo, lat_hi = float(c_info["lat_range"][0]) - 0.1, float(c_info["lat_range"][1]) + 0.1
         lon_lo, lon_hi = float(c_info["lon_range"][0]) - 0.1, float(c_info["lon_range"][1]) + 0.1
 
@@ -558,7 +559,8 @@ def audit_pre_seas5_grib(cfg: Dict[str, Any], grib_dir: Path) -> List[AuditCheck
     land_mask_issues: List[str] = []
     unit_notes: List[str] = []
 
-    for gf in sst_gribs:
+    for idx_g, gf in enumerate(sst_gribs, start=1):
+        LOGGER.info("[Gate 1 | SEAS5 %d/%d] Inspecting %s (%.1f MB)...", idx_g, len(sst_gribs), gf.name, gf.stat().st_size / 1e6)
         try:
             ds = xr.open_dataset(
                 gf,
@@ -755,9 +757,12 @@ def run_pre_preprocessing_audit(
 ) -> List[AuditCheck]:
     """Execute full Gate 1 (Pre-Preprocessing) audit across all 4 raw data sources."""
     checks: List[AuditCheck] = []
+    LOGGER.info("=== Starting Gate 1 (Pre-Preprocessing Audit) ===")
     checks.extend(audit_pre_crw_cache(cfg, raw_dir))
+    LOGGER.info("[Gate 1 | ERSST v5] Auditing raw Tropical Pacific grid...")
     checks.extend(audit_pre_ersst_raw(cfg, raw_dir, hist_start_year=hist_start_year))
     checks.extend(audit_pre_seas5_grib(cfg, grib_dir or (raw_dir / "seas5_grib")))
+    LOGGER.info("[Gate 1 | GCBD] Auditing raw CSV...")
     checks.extend(audit_pre_gcbd_raw(raw_dir))
     return checks
 
@@ -1365,10 +1370,16 @@ def run_post_preprocessing_audit(
 ) -> List[AuditCheck]:
     """Execute full Gate 2 (Post-Preprocessing) audit across all processed artifacts."""
     checks: List[AuditCheck] = []
+    LOGGER.info("=== Starting Gate 2 (Post-Preprocessing Audit) ===")
+    LOGGER.info("[Gate 2] Auditing aggregated CRW...")
     checks.extend(audit_post_crw(cfg, raw_dir))
+    LOGGER.info("[Gate 2] Auditing causal ENSO...")
     checks.extend(audit_post_enso(cfg, raw_dir))
+    LOGGER.info("[Gate 2] Auditing curated GCBD...")
     checks.extend(audit_post_gcbd(cfg, proc_dir))
+    LOGGER.info("[Gate 2] Auditing harmonized 25-member SEAS5...")
     checks.extend(audit_post_seas5(cfg, proc_dir))
+    LOGGER.info("[Gate 2] Auditing master causal panel, splits & tiny_sample...")
     checks.extend(audit_post_master_panel_and_splits(cfg, proc_dir, samples_dir, splits_path))
     return checks
 
