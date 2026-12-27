@@ -459,8 +459,12 @@ def fetch_crw_erddap_for_clusters(
         first_meta = full_px.drop_duplicates(subset=["px_id"]).set_index("px_id").reindex(px_u)
         del full_px
 
-        piv_sst = pd.DataFrame(sst_mat, index=pd.DatetimeIndex(dates_u), columns=px_u)
+        # Reindex to complete daily Gregorian calendar so short satellite outages (<=3d, e.g. 2024-07-04..06)
+        # are linearly interpolated in time and 84-day rolling DHW stays aligned with exact calendar days.
+        full_cal = pd.date_range(pd.Timestamp(dates_u[0]), pd.Timestamp(dates_u[-1]), freq="D")
+        piv_sst = pd.DataFrame(sst_mat, index=pd.DatetimeIndex(dates_u), columns=px_u).reindex(full_cal)
         piv_sst = piv_sst.interpolate(method="time", limit=3).bfill().ffill()
+        dhw_aligned = pd.DataFrame(dhw_mat, index=pd.DatetimeIndex(dates_u), columns=px_u).reindex(full_cal).to_numpy(dtype=np.float64)
 
         mmm_vec = np.array(
             [float(mmm_series.get(k, fallback_mmm.get(k, np.nanmean(piv_sst[k])))) for k in px_u],
@@ -485,7 +489,7 @@ def fetch_crw_erddap_for_clusters(
             cluster_id=cluster_id,
             sst_pixels=piv_sst.to_numpy(dtype=np.float64),
             mmm_pixels=mmm_vec,
-            official_dhw_pixels=dhw_mat,
+            official_dhw_pixels=dhw_aligned,
             hotspot_threshold_c=hs_thresh,
             dhw_window_days=dhw_win,
         )

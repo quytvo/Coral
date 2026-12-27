@@ -778,7 +778,7 @@ def audit_post_crw(
     raw_dir: Path,
     spike_threshold_c: float = 3.0,
     flatline_min_days: int = 7,
-    max_allowed_gap_days: int = 5,
+    max_allowed_gap_days: int = 0,
 ) -> List[AuditCheck]:
     """Audit aggregated CRW daily cluster & pixel parquet tables (continuity, calendar, spikes, flatlines, gaps)."""
     checks: List[AuditCheck] = []
@@ -827,7 +827,8 @@ def audit_post_crw(
     n_inf, n_fill = _count_fill_and_nonfinite(sst_arr)
     sst_in_bounds = bool(df["sst_mean"].between(-2.0, 35.5).all())
     p90_sst_ok = bool((df["sst_p90"] >= df["sst_mean"] - 1e-6).all())
-    p90_dhw_ok = bool((df["dhw_p90"] >= df["dhw_mean"] - 1e-6).all())
+    # DHW is zero-inflated (p90 can legitimately be 0 < mean when <10% of pixels are hot), so check >= 0
+    p90_dhw_ok = bool((df["dhw_p90"] >= -1e-9).all())
     dhw_nonneg = bool((df["dhw_mean"] >= -1e-9).all())
     mmm_ok = bool(df["mmm_mean"].between(27.0, 31.5).all())
     if n_inf == 0 and n_fill == 0 and sst_in_bounds and p90_sst_ok and p90_dhw_ok and dhw_nonneg and mmm_ok:
@@ -837,7 +838,7 @@ def audit_post_crw(
             source,
             "units_fillvalue_and_physical_bounds",
             "PASS",
-            f"0 FillValues/infs; SST in [{df['sst_mean'].min():.2f}, {df['sst_mean'].max():.2f}] C; p90 >= mean; DHW >= 0; MMM in [27.0, 31.5] C.",
+            f"0 FillValues/infs; SST in [{df['sst_mean'].min():.2f}, {df['sst_mean'].max():.2f}] C; sst_p90 >= mean; DHW/p90 >= 0; MMM in [27.0, 31.5] C.",
         )
     else:
         _add_check(

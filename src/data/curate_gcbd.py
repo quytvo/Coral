@@ -214,6 +214,21 @@ def curate_gcbd_records(
     df["survey_date"] = survey_dates.loc[valid_date_mask].dt.normalize()
     n_after_strict_date = len(df)
 
+    # Deduplicate multi-transect surveys at the exact same (latitude, longitude, survey_date)
+    # by averaging percent_bleaching so one reef site is never double-counted.
+    if len(df) > 0:
+        agg_spec: Dict[str, Any] = {
+            c: ("mean" if c == "percent_bleaching" else "first")
+            for c in df.columns
+            if c not in ("latitude", "longitude", "survey_date")
+        }
+        transect_counts = df.groupby(["latitude", "longitude", "survey_date"], sort=False).size().rename("n_transects_merged")
+        df = df.groupby(["latitude", "longitude", "survey_date"], as_index=False, sort=False).agg(agg_spec)
+        df["n_transects_merged"] = transect_counts.to_numpy(dtype=np.int32)
+    else:
+        df["n_transects_merged"] = pd.Series(dtype=np.int32)
+    n_after_dedup = len(df)
+
     # Biological lag matching window [survey_date - 42d, survey_date + 14d] (Peer-Review m5)
     df["lag_window_start"] = df["survey_date"] + pd.Timedelta(days=int(lag_window_days[0]))
     df["lag_window_end"] = df["survey_date"] + pd.Timedelta(days=int(lag_window_days[1]))
@@ -283,7 +298,9 @@ def curate_gcbd_records(
         "n_in_scs_domain": int(n_in_scs),
         "n_after_nonnull_ymd": int(n_after_nonnull_date),
         "n_after_strict_date_qc": int(n_after_strict_date),
+        "n_after_site_date_dedup": int(n_after_dedup),
         "n_within_10km_reef_pixel": int(df["within_10km_reef_pixel"].sum()) if len(df) > 0 else 0,
+        "n_within_50km_reef_pixel": int((df["nearest_reef_pixel_km"] <= 50.0).sum()) if len(df) > 0 else 0,
         "max_match_radius_km": float(max_match_radius_km),
         "biological_lag_window_days": list(lag_window_days),
         "episode_counts_all_scs": {str(k): int(v) for k, v in episode_counts.items()},
