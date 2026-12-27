@@ -1296,9 +1296,9 @@ def audit_post_master_panel_and_splits(
             f"DHW decomposition violated: max_err={max_decomp_err}, h12_known_max={h12_known_max}",
         )
 
-    dev_dates = pd.to_datetime(splits["dev_subset"]["issue_dates"])
+    dev_dates = pd.DatetimeIndex(pd.to_datetime(splits["dev_subset"]["issue_dates"]))
     dev_max_yr = int(cfg["dataset_tiers"]["dev"]["max_year"])
-    dev_ok = (len(dev_dates) > 0) and (int(dev_dates.dt.year.max()) <= dev_max_yr)
+    dev_ok = (len(dev_dates) > 0) and (int(dev_dates.year.max()) <= dev_max_yr)
 
     train_set = set(splits["initial_train_issue_dates"])
     test_set = set(splits["walk_forward_test_issue_dates"])
@@ -1311,7 +1311,7 @@ def audit_post_master_panel_and_splits(
             source,
             "splits_hygiene_and_no_leakage",
             "FAIL",
-            f"dev_max_year_ok={dev_ok} (max={int(dev_dates.dt.year.max()) if len(dev_dates) else None}), train_test_overlap={len(train_test_overlap)}",
+            f"dev_max_year_ok={dev_ok} (max={int(dev_dates.year.max()) if len(dev_dates) else None}), train_test_overlap={len(train_test_overlap)}",
         )
     else:
         _add_check(
