@@ -353,6 +353,8 @@ def fetch_crw_erddap_for_clusters(
             )
 
         yearly_chunks: List[pd.DataFrame] = []
+        keep_cols = ["date", "latitude", "longitude", "CRW_SST", "CRW_DHW", "CRW_HOTSPOT"]
+        LOGGER.info("Loading/downloading CRW cluster '%s' (%d..%d)...", cluster_id, y_start, y_end)
         for year in range(y_start, y_end + 1):
             req_start = max(pd.Timestamp(f"{year}-01-01"), ds_t_min)
             req_end = min(pd.Timestamp(f"{year}-12-31"), ds_t_max)
@@ -362,7 +364,7 @@ def fetch_crw_erddap_for_clusters(
             chunk_file = cache_dir / f"crw_{cluster_id}_{year}.parquet"
             if chunk_file.exists() and chunk_file.stat().st_size > 0:
                 if not download_only:
-                    yearly_chunks.append(pd.read_parquet(chunk_file))
+                    yearly_chunks.append(pd.read_parquet(chunk_file, columns=keep_cols))
                 else:
                     LOGGER.info("Cache already exists (skipping): %s", chunk_file.name)
                 continue
@@ -392,54 +394,90 @@ def fetch_crw_erddap_for_clusters(
             raw_df.to_parquet(tmp_file, compression="snappy", index=False)
             os.replace(tmp_file, chunk_file)
             if not download_only:
-                yearly_chunks.append(raw_df)
+                yearly_chunks.append(raw_df[keep_cols])
 
         if download_only:
             LOGGER.info("Finished caching CRW %s (%d..%d) -> %s", cluster_id, y_start, y_end, cache_dir)
             continue
 
+        LOGGER.info("Aggregating %d yearly cache chunks for cluster '%s'...", len(yearly_chunks), cluster_id)
         full_px = pd.concat(yearly_chunks, ignore_index=True)
-        full_px["pixel_key"] = (
-            full_px["latitude"].round(3).astype(str) + "_" + full_px["longitude"].round(3).astype(str)
-        )
-        # Keep consistently wet ocean/reef pixels (>=95% daily coverage)
-        counts = full_px.groupby("pixel_key")["CRW_SST"].count()
-        total_days = full_px["date"].nunique()
-        valid_keys = counts[counts >= int(0.95 * total_days)].index
-        full_px = full_px[full_px["pixel_key"].isin(valid_keys)].copy()
+        yearly_chunks.clear()
 
-        # Derive pixel static MMM from CRW_SST - CRW_HOTSPOT where CRW_HOTSPOT > 0, else monthly climatology max
-        pos_hs = full_px[full_px["CRW_HOTSPOT"] > 0.05].copy()
-        if not pos_hs.empty:
-            pos_hs["mmm_est"] = pos_hs["CRW_SST"] - pos_hs["CRW_HOTSPOT"]
-            mmm_series = pos_hs.groupby("pixel_key")["mmm_est"].median()
+        # Bijective int64 pixel ID for (round(lat, 3), round(lon, 3)) — avoids creating 100M+ Python strings
+        lat_r3 = np.round(full_px["latitude"].to_numpy(dtype=np.float64) * 1000.0).astype(np.int64)
+        lon_r3 = np.round(full_px["longitude"].to_numpy(dtype=np.float64) * 1000.0).astype(np.int64)
+        px_id_all = lat_r3 * 1_000_000 + lon_r3
+        full_px["px_id"] = px_id_all
+
+        # Keep consistently wet ocean/reef pixels (>=95% daily coverage)
+        dates_all = pd.to_datetime(full_px["date"]).dt.normalize()
+        total_days = int(dates_all.nunique())
+        uniq_ids, id_counts = np.unique(px_id_all, return_counts=True)
+        valid_ids = uniq_ids[id_counts >= int(0.95 * total_days)]
+        keep_mask = np.isin(px_id_all, valid_ids)
+        full_px = full_px.loc[keep_mask].copy()
+        dates_valid = pd.to_datetime(full_px["date"]).dt.normalize()
+
+        # Derive pixel static MMM from CRW_SST - CRW_HOTSPOT where CRW_HOTSPOT > 0.05, else monthly clim max
+        pos_mask = full_px["CRW_HOTSPOT"].to_numpy(dtype=np.float64) > 0.05
+        if np.any(pos_mask):
+            pos_df = pd.DataFrame(
+                {
+                    "px_id": full_px["px_id"].to_numpy()[pos_mask],
+                    "mmm_est": (
+                        full_px["CRW_SST"].to_numpy(dtype=np.float64)[pos_mask]
+                        - full_px["CRW_HOTSPOT"].to_numpy(dtype=np.float64)[pos_mask]
+                    ),
+                }
+            )
+            mmm_series = pos_df.groupby("px_id")["mmm_est"].median()
         else:
             mmm_series = pd.Series(dtype=float)
 
-        full_px["month"] = full_px["date"].dt.month
-        clim_ref = full_px[(full_px["date"].dt.year >= 1985) & (full_px["date"].dt.year <= 2012)]
-        if clim_ref.empty:
-            clim_ref = full_px
-        fallback_mmm = clim_ref.groupby(["pixel_key", "month"])["CRW_SST"].mean().groupby("pixel_key").max()
+        clim_mask = (dates_valid.dt.year >= 1985) & (dates_valid.dt.year <= 2012)
+        clim_src = full_px.loc[clim_mask] if bool(clim_mask.any()) else full_px
+        clim_months = (dates_valid.loc[clim_mask].dt.month if bool(clim_mask.any()) else dates_valid.dt.month).to_numpy()
+        fallback_mmm = (
+            pd.DataFrame({"px_id": clim_src["px_id"].to_numpy(), "month": clim_months, "CRW_SST": clim_src["CRW_SST"].to_numpy()})
+            .groupby(["px_id", "month"])["CRW_SST"]
+            .mean()
+            .groupby("px_id")
+            .max()
+        )
 
-        piv_sst = full_px.pivot(index="date", columns="pixel_key", values="CRW_SST").sort_index()
+        # Fast NumPy 2D scatter into (n_days, n_pixels) — identical to DataFrame.pivot without string/pivot overhead
+        dates_u, date_inv = np.unique(dates_valid.to_numpy(dtype="datetime64[ns]"), return_inverse=True)
+        px_u, px_inv = np.unique(full_px["px_id"].to_numpy(dtype=np.int64), return_inverse=True)
+
+        sst_mat = np.full((len(dates_u), len(px_u)), np.nan, dtype=np.float64)
+        sst_mat[date_inv, px_inv] = full_px["CRW_SST"].to_numpy(dtype=np.float64)
+        dhw_mat = np.full((len(dates_u), len(px_u)), np.nan, dtype=np.float64)
+        dhw_mat[date_inv, px_inv] = full_px["CRW_DHW"].to_numpy(dtype=np.float64)
+
+        # Extract per-pixel representative lat/lon once on unique pixels
+        first_meta = full_px.drop_duplicates(subset=["px_id"]).set_index("px_id").reindex(px_u)
+        del full_px
+
+        piv_sst = pd.DataFrame(sst_mat, index=pd.DatetimeIndex(dates_u), columns=px_u)
         piv_sst = piv_sst.interpolate(method="time", limit=3).bfill().ffill()
-        piv_dhw = full_px.pivot(index="date", columns="pixel_key", values="CRW_DHW").reindex(piv_sst.index)
 
-        px_cols = list(piv_sst.columns)
         mmm_vec = np.array(
-            [float(mmm_series.get(k, fallback_mmm.get(k, np.nanmean(piv_sst[k])))) for k in px_cols],
+            [float(mmm_series.get(k, fallback_mmm.get(k, np.nanmean(piv_sst[k])))) for k in px_u],
             dtype=np.float64,
         )
 
-        px_meta = (
-            full_px.groupby("pixel_key")[["latitude", "longitude"]]
-            .first()
-            .reindex(px_cols)
-            .reset_index()
+        px_lats = first_meta["latitude"].to_numpy(dtype=np.float64)
+        px_lons = first_meta["longitude"].to_numpy(dtype=np.float64)
+        px_meta = pd.DataFrame(
+            {
+                "pixel_key": [f"{round(la, 3)}_{round(lo, 3)}" for la, lo in zip(px_lats, px_lons)],
+                "latitude": px_lats,
+                "longitude": px_lons,
+                "cluster_id": cluster_id,
+                "mmm": mmm_vec,
+            }
         )
-        px_meta["cluster_id"] = cluster_id
-        px_meta["mmm"] = mmm_vec
         pixel_records.append(px_meta)
 
         cluster_df, max_diff = aggregate_cluster_pixels_to_daily(
@@ -447,14 +485,14 @@ def fetch_crw_erddap_for_clusters(
             cluster_id=cluster_id,
             sst_pixels=piv_sst.to_numpy(dtype=np.float64),
             mmm_pixels=mmm_vec,
-            official_dhw_pixels=piv_dhw.to_numpy(dtype=np.float64),
+            official_dhw_pixels=dhw_mat,
             hotspot_threshold_c=hs_thresh,
             dhw_window_days=dhw_win,
         )
         LOGGER.info(
             "Cluster %s aggregated (%d pixels, %d days, max CRW DHW diff=%s)",
             cluster_id,
-            len(px_cols),
+            len(px_u),
             len(cluster_df),
             f"{max_diff:.4f}" if max_diff is not None else "N/A",
         )

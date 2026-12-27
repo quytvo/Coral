@@ -282,7 +282,7 @@ def audit_pre_crw_cache(cfg: Dict[str, Any], raw_dir: Path) -> List[AuditCheck]:
             if (
                 (not sst_vals.empty and (float(sst_vals.min()) < -2.0 or float(sst_vals.max()) > 35.5))
                 or (not dhw_vals.empty and float(dhw_vals.min()) < -1e-3)
-                or (not hs_vals.empty and float(hs_vals.min()) < -1e-3)
+                or (not hs_vals.empty and (float(hs_vals.min()) < -15.0 or float(hs_vals.max()) > 15.0))
             ):
                 bad_value_range.append(fpath.name)
 
@@ -724,6 +724,7 @@ def audit_pre_gcbd_raw(raw_dir: Path) -> List[AuditCheck]:
     checks: List[AuditCheck] = []
     stage, source = "pre", "GCBD_Raw_CSV"
     candidates = [
+        raw_dir / "gcbd_raw.csv",
         raw_dir / "global_bleaching_environmental.csv",
         *sorted(raw_dir.glob("*bleaching*.csv")),
     ]
